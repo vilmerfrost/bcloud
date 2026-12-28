@@ -1,0 +1,104 @@
+# bcloud
+
+Looks at PostgreSQL databases, Docker containers, Bicep files and `.env` files without showing a secret. A command line
+tool and an MCP server in one binary. Pure Blood `0.0.25`: no Python, no `psql`, no `docker` and no `az` program behind it.
+
+```sh
+blood build --release -o ./bcloud
+export DATABASE_URL=...                    # or --env-file FILE --key KEY
+./bcloud pg query "SELECT id, comment, password_hash FROM users"
+```
+```
+id | comment | password_hash
+1 | a fine comment | [REDACTED]
+(1 rows)
+```
+
+## Commands
+
+| Command | Shows |
+|---|---|
+| `bcloud pg query <sql>` | the rows of one `SELECT`, `WITH ... SELECT`, `EXPLAIN` or `SHOW` |
+| `bcloud pg schema [table]` | tables, columns and types, with the sensitive column names marked |
+| `bcloud env-audit <file>` | keys, line numbers, empty, doubled and missing keys. Never a value |
+| `bcloud docker ps [--all]` | containers |
+| `bcloud docker logs <container>` | the end of a log, redacted |
+| `bcloud docker inspect <container>` | state, ports, mounts and the names of the environment |
+| `bcloud bicep audit [dir]` | hardcoded secrets, public access, weak TLS, and all resources |
+| `bcloud mcp` | the MCP server on stdin and stdout |
+| `bcloud torture-check --all` | attacks this build and counts the bytes that leak |
+
+`--json` gives JSON, `--root DIR` sets the folder that no file may lead out of. Exit status: `0` fine, `1` refused, failed
+or found something, `2` wrong usage. `BCLOUD_OFF=1` switches everything off: commands and MCP tools answer that they are
+off, read nothing and exit `0`. It never means "without protection".
+
+The connection URL is not accepted on the command line, where other users of the machine can read it.
+
+## Why it does not leak
+
+**SQL is parsed, not searched.** `src/sql_guard.blood` knows a small part of SQL that only reads. Everything else is refused
+before a connection is opened: other statements, functions off the allowlist, unknown operators and types, whole rows as
+values. PostgreSQL gets a statement written anew from what was understood, so a trick of spelling has nobody to fool.
+
+**A sensitive column may be asked for in one way:** alone, in the outermost select list, where it comes back redacted. In
+a filter, a sort key, a cast, a function or a subquery the statement is refused, because `WHERE password LIKE 'a%'` gives a
+password away one letter at a time.
+
+**The origin decides, not only the name.** The server tells the table and column behind each output column. PostgreSQL names
+a view as the origin of its columns, so `bcloud` also follows views down to their tables. A column without an origin
+is redacted, unless it is a number that only `count`, `sum`, `avg`, `min`, `max` or constants went into.
+
+**The session is read only,** and the server has to confirm it. Login is SCRAM-SHA-256 with the server's proof checked, MD5 on
+this machine only, or trust. A password is never sent in clear text.
+
+**Errors are ours.** PostgreSQL quotes values in its messages. Only the SQLSTATE comes out.
+
+**Docker is asked through its socket.** There is no command line to add an option to, and Docker contexts are not
+followed. Environment values never come out. Secrets that a container was given are looked for in its log as they are, so a
+log line that prints a password without any hint is clean too.
+
+**The compiler keeps the limits.** `package.blood` grants no `.Process`, so this program cannot start another one.
+
+Every answer goes through `bsafe.redact` at the end as well.
+
+## Configuration
+
+`bcloud.toml` in the root, see [bcloud.example.toml](bcloud.example.toml). It is the only way to allow another machine. A
+file that is broken, has an unknown key or is a link out of the root stops the command. Whoever may write this file may widen
+what an agent can reach, so keep it out of the agent's hands.
+
+## MCP
+
+```json
+{ "mcpServers": { "bcloud": { "command": "/path/to/bcloud", "args": ["mcp", "--root", "/path/to/project"] } } }
+```
+
+Tools: `bcloud_env_audit`, `bcloud_pg_query`, `bcloud_pg_schema`, `bcloud_docker_ps`, `bcloud_docker_logs`,
+`bcloud_bicep_audit`. One message has 1 MiB at most.
+
+## What it cannot do
+
+- **A secret with a harmless name.** A password in a plain table column called `note` is shown, unless it looks random or has a
+  known shape. Name such columns in `sensitive_columns`.
+- **Numbers tell something.** `count`, `sum` and the rest work on harmless columns and tell about those.
+- **More is hidden than needed.** Computed text, dates and view columns are redacted, and so are the text values of
+  key-value tables such as `settings(key, value)`.
+- **Schema goes by name.** `pg schema` marks sensitive names. It does not follow views; `pg query` does.
+- **No TLS.** On an allowed remote host the rows cross the network in the open. Use a tunnel to this machine instead.
+- **A socket may be a tunnel.** `bcloud` cannot see where a local port or socket that somebody forwarded leads.
+- **Bicep is read, not compiled.** Values that come from modules, parameter files or expressions are not followed.
+- **Pre-alpha cryptography.** SCRAM uses `std.crypto` of Blood, which is not audited. Windows is not supported, and Linux has
+  not been tested yet.
+
+## Develop
+
+```sh
+blood check && blood lint && blood test
+blood build --release -o ./bcloud && ./bcloud torture-check --all
+bsynth scan --repo . --json
+```
+
+[bsafe](vendor/bsafe) is linked as a workspace member, an exact copy of its commit
+`11e596542a69d7ccf02c44d520e731ffb81713bf`. See [AGENTS.md](AGENTS.md) for how to prove that.
+
+MIT license.

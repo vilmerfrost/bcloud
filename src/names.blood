@@ -1,0 +1,111 @@
+namespace bcloud.names
+
+// Decides by its name alone whether a column, key or parameter holds a secret. The name is cut into words, so
+// `comment` and `author_id` can never match by a part of themselves. An unknown ending counts as secret.
+
+const SECRET_WORDS: [str; 33] = [
+    "password", "passwords", "passwd", "pwd", "passphrase", "passcode", "pin", "secret", "secrets", "token", "tokens",
+    "apikey", "credential", "credentials", "cred", "creds", "hash", "hashed", "hashes", "salt", "cookie", "cookies", "otp",
+    "totp", "mfa", "cvv", "cvc", "ssn", "jwt", "bearer", "authorization", "signature", "nonce",
+]
+/// Parts that make one long word secret: `userpassword`, `clientsecret`.
+const SECRET_PARTS: [str; 11] = [
+    "password", "passwd", "passphrase", "passwort", "secret", "apikey", "privatekey", "accesskey", "credential", "sessionkey",
+    "authtoken",
+]
+const KEY_OWNERS: [str; 24] = [
+    "api", "access", "private", "secret", "encryption", "decryption", "signing", "master", "auth", "account", "storage",
+    "shared", "session", "service", "subscription", "ssh", "deploy", "webhook", "hmac", "aes", "rsa", "client", "admin", "recovery",
+]
+/// Last words that tell about a secret and do not hold one. Shorter than the list in `bsafe.redact` on purpose:
+/// here the value is one database cell, and `password_reset` or `token_index` may well hold something usable.
+const ABOUT: [str; 24] = [
+    "at", "count", "counts", "length", "len", "enabled", "disabled", "required", "expiry", "expires", "expiration", "ttl",
+    "type", "kind", "algorithm", "alg", "policy", "version", "status", "limit", "max", "min", "expired", "rotation",
+]
+const VALUE_COLUMNS: [str; 11] = ["value", "val", "data", "content", "contents", "body", "payload", "key", "text", "plaintext", "raw"]
+const LABEL_COLUMNS: [str; 13] = [
+    "key", "name", "setting", "param", "parameter", "variable", "var", "option", "property", "field", "config_key", "k", "label",
+]
+
+pub fn one_of(word: str, list: [str]) -> bool {
+    for x in list { if word == x { return true } }
+    false
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(std.text.ascii_lower(s.byte(i))) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `dbPassword2`, `DB-PASSWORD` -> `db`, `password`. Everything but ASCII letters and digits parts two words;
+/// letters outside ASCII are dropped, so an accent cannot hide a word.
+pub fn words(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    let n = name.len()
+    for i in 0..=n {
+        let b: u8 = if i < n { name.byte(i) } else { '_' }
+        if b >= 128 { continue }
+        let sep = !std.text.is_ascii_alnum(b)
+        let split = sep
+        if !split && word.len() > 0 && std.text.is_ascii_upper(b) {
+            let small_next = i + 1 < n && std.text.is_ascii_lower(name.byte(i + 1))
+            split = !std.text.is_ascii_upper(name.byte(i - 1)) || small_next
+        }
+        if split && word.len() > 0 {
+            let cut = word.len()
+            while cut > 0 && std.text.is_ascii_digit(word.byte(cut - 1)) { cut -= 1 }
+            if cut > 0 { out.push(word[0..cut].clone()) }
+            word = ""
+        }
+        if !sep { word.push_byte(std.text.ascii_lower(b)) }
+    }
+    out
+}
+
+/// Whether a column or key with this name is redacted. `extra` are more names, from `bcloud.toml`.
+pub fn is_sensitive(name: str, extra: Vec<str>) -> bool {
+    let small = lower(name)
+    for x in extra { if lower(x) == small { return true } }
+    let all = words(name)
+    let n = all.len()
+    if n == 0 { return false }
+    let last = all[n - 1].clone()
+    if last == "id" && n > 1 && (all[n - 2] == "secret" || all[n - 2] == "session") { return true }
+    if one_of(last, ABOUT) { return false }
+    for i in 0..n {
+        let w = all[i].clone()
+        if one_of(w, SECRET_WORDS) { return true }
+        if w.starts_with("secretar") { continue }
+        for part in SECRET_PARTS { if w.contains(part) { return true } }
+        if w.len() > 5 && (w.ends_with("hash") || w.ends_with("token")) { return true }
+        if (w == "key" || w == "keys") && i > 0 && one_of(all[i - 1], KEY_OWNERS) { return true }
+    }
+    // `pass_word`, `api_k_e_y`: the words joined again.
+    let joined = std.text.join(all, "")
+    for part in SECRET_PARTS { if joined.contains(part) && !joined.contains("secretar") { return true } }
+    bsafe.redact.is_secret_key(name)
+}
+
+/// The value column of a table whose name says that it stores secrets: `api_tokens.value`.
+pub fn is_vault_cell(table: str, column: str, extra: Vec<str>) -> bool {
+    is_sensitive(table, extra) && one_of(lower(column), VALUE_COLUMNS)
+}
+
+/// A column that names what stands in the rest of its row: `settings.key`.
+pub fn is_label(column: str) -> bool { one_of(lower(column), LABEL_COLUMNS) }
+
+/// `DB_PASSWORD` in a label column: one word without blanks, and the name of a secret.
+pub fn is_secret_label(cell: str) -> bool {
+    if cell.len() == 0 || cell.len() > 128 { return false }
+    for i in 0..cell.len() { if cell.byte(i) <= ' ' { return false } }
+    is_sensitive(cell, [])
+}
+
+/// The other half of a label: `value`, `config_value`.
+pub fn is_value(column: str) -> bool {
+    let all = words(column)
+    all.len() > 0 && (all[all.len() - 1] == "value" || all[all.len() - 1] == "val")
+}

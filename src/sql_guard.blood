@@ -1,0 +1,590 @@
+namespace bcloud.sql
+
+// The gate in front of the database: a parser for the small part of SQL that only reads. Everything it does
+// not know is refused, so a new function, operator or statement of PostgreSQL is refused too. The statement
+// that goes on is written anew from what was understood (`Plan.sql`), names in quotes and functions with their
+// `pg_catalog` in front, so nothing hides in a spelling that two parsers read differently.
+//
+// A column with a sensitive name may be asked for in one way only: alone, in the outermost select list, where
+// `pg_client` sees its origin on the wire and redacts it. Anywhere else (a filter, a function, a cast, a
+// subquery) it could be guessed a letter at a time or come back under another name, so the statement is refused.
+
+const AGGREGATES: [str; 5] = ["count", "sum", "avg", "min", "max"]
+const FUNCTIONS: [str; 15] = [
+    "bool_and", "bool_or", "lower", "upper", "length", "substr", "left", "right", "date_trunc", "now", "round", "abs", "array_length",
+    "coalesce", "nullif",
+]
+const TYPES: [str; 21] = [
+    "int", "integer", "bigint", "smallint", "int2", "int4", "int8", "numeric", "decimal", "real", "float4", "float8", "text", "varchar",
+    "date", "time", "timestamp", "timestamptz", "interval", "boolean", "uuid",
+]
+const OPERATORS: [str; 18] = ["=", "<>", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "||", "~", "~*", "!~", "!~*", "~~"]
+const EXTRACT_FIELDS: [str; 14] = [
+    "year", "month", "day", "hour", "minute", "second", "epoch", "dow", "isodow", "doy", "week", "quarter", "isoyear", "milliseconds",
+]
+/// Settings that `SHOW` may name. Others hold connection strings, paths and commands.
+const SETTINGS: [str; 13] = [
+    "server_version", "server_version_num", "server_encoding", "client_encoding", "timezone", "datestyle", "search_path", "max_connections",
+    "statement_timeout", "lock_timeout", "transaction_read_only", "default_transaction_read_only", "transaction_isolation",
+]
+/// Words that cannot be a name without quotes.
+const RESERVED: [str; 74] = [
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "between", "both", "case", "cast", "check", "collate", "create", "cross",
+    "desc", "distinct", "do", "else", "end", "escape", "except", "exists", "false", "fetch", "filter", "for", "from", "full", "grant", "group",
+    "having", "ilike", "in", "inner", "intersect", "into", "is", "isnull", "join", "lateral", "left", "like", "limit", "natural", "not",
+    "notnull", "null", "offset", "on", "only", "or", "order", "outer", "over", "returning", "right", "row", "select", "similar", "some",
+    "table", "tablesample", "then", "to", "true", "union", "using", "values", "when", "where", "window", "with",
+]
+const MAX_DEPTH: u64 = 40
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Rows, Explain, Setting }
+
+/// A table or view in a `FROM`; `range` is the name it goes by in the statement.
+pub struct Table { pub schema: str, pub name: str, pub range: str }
+/// A column by name. `item`: it stands alone in the outermost select list; `label`: the alias it has there.
+pub struct Ref { pub range: str, pub name: str, pub item: bool, pub label: str, pub at: u64 }
+
+/// A statement that passed, and what still has to be checked against the catalog and the wire.
+pub struct Plan {
+    pub kind: Kind,
+    pub sql: str,
+    pub tables: Vec<Table>,
+    /// Names of common table expressions and subqueries.
+    pub derived: Vec<str>,
+    pub ctes: Vec<str>,
+    pub refs: Vec<Ref>,
+    pub aliases: Vec<str>,
+    /// Aliases inside subqueries.
+    pub nested: Vec<str>,
+    /// For each output column, whether it is a number that only aggregates or constants went into. Empty when
+    /// the columns cannot be counted because of a `*`.
+    pub safe_numbers: Vec<bool>,
+    /// The number or order of rows tells about the values: `DISTINCT`, a set operation, `ORDER BY 1`.
+    pub ordered: bool,
+}
+
+priv struct P {
+    toks: Vec<Token>, i: u64, depth: u64,
+    plan: Plan,
+    /// Column names seen outside an aggregate, and subqueries inside expressions.
+    loose: u64, aggregate: u64,
+    nested_at: Vec<u64>,
+    star: bool,
+}
+
+/// One output column of a select list.
+@derive(Copy)
+priv struct Item { star: bool, safe: bool }
+
+priv fn P.kind(p: P) -> Tok { p.toks[p.i].kind }
+priv fn P.at(p: P) -> u64 { p.toks[p.i].at }
+priv fn P.text(p: P) -> view str { p.toks[p.i].text }
+priv fn P.next(mut p: P) { if p.i + 1 < p.toks.len() { p.i += 1 } }
+priv fn P.is_word(p: P, w: str) -> bool { p.kind() == Tok.Word && p.text() == w }
+priv fn P.is_punct(p: P, w: str) -> bool { p.kind() == Tok.Punct && p.text() == w }
+priv fn P.is_op(p: P, w: str) -> bool { p.kind() == Tok.Op && p.text() == w }
+priv fn P.peek_punct(p: P, n: u64, w: str) -> bool { p.i + n < p.toks.len() && p.toks[p.i + n].kind == Tok.Punct && p.toks[p.i + n].text == w }
+priv fn P.peek_word(p: P, n: u64, w: str) -> bool { p.i + n < p.toks.len() && p.toks[p.i + n].kind == Tok.Word && p.toks[p.i + n].text == w }
+
+priv fn P.put(mut p: P, s: str) {
+    if p.plan.sql.len() > 0 { p.plan.sql.push(" ") }
+    p.plan.sql.push(s)
+}
+priv fn quote_name(s: str) -> str { "\"$s\"" }
+
+/// Takes the keyword `w` if it is next, and writes it.
+priv fn P.eat(mut p: P, w: str) -> bool {
+    if !p.is_word(w) { return false }
+    p.put(std.text.ascii_upper_str(w))
+    p.next()
+    true
+}
+priv fn P.eat_punct(mut p: P, w: str) -> bool {
+    if !p.is_punct(w) { return false }
+    p.put(w)
+    p.next()
+    true
+}
+priv fn P.no(p: P, why: str) -> Refused { Refused { why: why.clone(), at: p.at() } }
+priv fn P.need(mut p: P, w: str) fails { Refused } { if !p.eat(w) { fail p.no("a form of statement that is not on the allowlist") } }
+priv fn P.need_punct(mut p: P, w: str) fails { Refused } { if !p.eat_punct(w) { fail p.no("a form of statement that is not on the allowlist") } }
+
+priv fn P.is_name(p: P) -> bool { p.kind() == Tok.Quoted || (p.kind() == Tok.Word && !bcloud.names.one_of(p.text(), RESERVED)) }
+
+/// A name as PostgreSQL stores it. `pg_` names belong to the system: statistics, sessions and roles hold data.
+priv fn P.name(mut p: P) -> str fails { Refused } {
+    if !p.is_name() { fail p.no("a form of statement that is not on the allowlist") }
+    let name = p.text().to_owned()
+    let small = bcloud.names.lower(name)
+    if small.starts_with("pg_") || small == "information_schema" { fail p.no("a system name; use the schema command") }
+    p.next()
+    name
+}
+
+priv fn P.deeper(mut p: P) fails { Refused } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail p.no("a statement nested too deep") }
+}
+
+// ---- Queries
+
+/// `outer`: this select list is what the caller sees.
+priv fn P.query(mut p: P, outer: bool) -> Vec<Item> fails { Refused } {
+    p.deeper()?
+    if p.eat("with") {
+        loop {
+            let at = p.at()
+            let name = p.name()?
+            p.put(quote_name(name))
+            for old in p.plan.ctes { if old == name { fail Refused { why: "two WITH queries of one name", at } } }
+            p.plan.ctes.push(name.clone())
+            p.plan.derived.push(move name)
+            p.need("as")?
+            p.need_punct("(")?
+            let _ = p.query(false)?
+            p.need_punct(")")?
+            if !p.eat_punct(",") { break }
+        }
+    }
+    let items = p.arm(outer)?
+    while p.is_word("union") || p.is_word("intersect") || p.is_word("except") {
+        if outer { p.plan.ordered = true }
+        p.put(std.text.ascii_upper_str(p.text().to_owned()))
+        p.next()
+        if !p.eat("all") { let _ = p.eat("distinct") }
+        let more = p.arm(outer)?
+        if any_star(items) || any_star(more) { fail p.no("a * in a set operation") }
+        for i in 0..std.num.min(items.len(), more.len()) { items[i].safe = items[i].safe && more[i].safe }
+    }
+    if p.eat("order") {
+        p.need("by")?
+        loop {
+            if p.sort_key()? { p.by_position(outer, items)? }
+            if !p.eat("asc") { let _ = p.eat("desc") }
+            if p.is_word("nulls") {
+                let _ = p.eat("nulls")
+                if !p.eat("first") { p.need("last")? }
+            }
+            if !p.eat_punct(",") { break }
+        }
+    }
+    if p.eat("limit") { p.number()? }
+    if p.eat("offset") { p.number()? }
+    p.depth -= 1
+    items
+}
+
+priv fn P.number(mut p: P) fails { Refused } {
+    if p.kind() != Tok.Number { fail p.no("a LIMIT or OFFSET that is not a number") }
+    p.put(p.text().to_owned())
+    p.next()
+}
+
+/// A key of `ORDER BY` or `GROUP BY`. True when it names no column: `1` and `(1)` stand for an output column there.
+priv fn P.sort_key(mut p: P) -> bool fails { Refused } {
+    let refs = p.plan.refs.len()
+    p.expr()?
+    p.plan.refs.len() == refs
+}
+
+priv fn any_star(items: Vec<Item>) -> bool {
+    for it in items { if it.star { return true } }
+    false
+}
+
+/// `DISTINCT` and positions work on output columns, whatever they hold.
+priv fn P.by_position(mut p: P, outer: bool, items: Vec<Item>) fails { Refused } {
+    if any_star(items) { fail p.no("a * together with DISTINCT or a position") }
+    if outer { p.plan.ordered = true }
+}
+
+priv fn P.arm(mut p: P, outer: bool) -> Vec<Item> fails { Refused } {
+    if p.is_punct("(") {
+        p.need_punct("(")?
+        let items = p.query(outer)?
+        p.need_punct(")")?
+        return items
+    }
+    p.need("select")?
+    let distinct = p.eat("distinct")
+    if !distinct { let _ = p.eat("all") }
+    let items: Vec<Item> = []
+    loop {
+        items.push(p.item(outer)?)
+        if !p.eat_punct(",") { break }
+    }
+    if distinct { p.by_position(outer, items)? }
+    if p.eat("from") {
+        loop {
+            p.joined()?
+            if !p.eat_punct(",") { break }
+        }
+    }
+    if p.eat("where") { p.expr()? }
+    if p.eat("group") {
+        p.need("by")?
+        loop {
+            if p.sort_key()? { p.by_position(outer, items)? }
+            if !p.eat_punct(",") { break }
+        }
+    }
+    if p.eat("having") { p.expr()? }
+    items
+}
+
+priv fn P.item(mut p: P, outer: bool) -> Item fails { Refused } {
+    if p.is_op("*") {
+        p.put("*")
+        p.next()
+        if outer { p.star = true }
+        return Item { star: true, safe: false }
+    }
+    if p.is_name() && p.peek_punct(1, ".") && p.i + 2 < p.toks.len() && p.toks[p.i + 2].kind == Tok.Op && p.toks[p.i + 2].text == "*" {
+        let range = p.name()?
+        p.put("${quote_name(range)}.*")
+        p.next()
+        p.next()
+        if outer { p.star = true }
+        return Item { star: true, safe: false }
+    }
+    let first = p.i
+    let refs = p.plan.refs.len()
+    let loose = p.loose
+    p.expr()?
+    // One name, or two with a dot: a column and nothing else.
+    let alone = p.plan.refs.len() == refs + 1 && (p.i == first + 1 || (p.i == first + 3 && p.toks[first + 1].kind == Tok.Punct && p.toks[first + 1].text == "."))
+    let safe = !alone && p.loose == loose
+    let label: str = ""
+    let named = p.eat("as")
+    if named || p.is_name() {
+        let at = p.at()
+        // After AS any word is a name.
+        if named && p.kind() == Tok.Word && !p.is_name() { label = p.text().to_owned(); p.next() } else { label = p.name()? }
+        p.put(quote_name(label))
+        if outer { p.plan.aliases.push(label.clone()) } else { p.plan.nested.push(label.clone()); p.nested_at.push(at) }
+    }
+    if alone && outer {
+        p.plan.refs[refs].item = true
+        p.plan.refs[refs].label = label
+    }
+    Item { star: false, safe }
+}
+
+// ---- FROM
+
+priv fn P.joined(mut p: P) fails { Refused } {
+    p.source()?
+    loop {
+        let cross = false
+        if p.is_word("cross") { cross = p.eat("cross") }
+        else if p.is_word("left") || p.is_word("right") || p.is_word("full") {
+            p.put(std.text.ascii_upper_str(p.text().to_owned()))
+            p.next()
+            let _ = p.eat("outer")
+        } else if p.is_word("inner") { let _ = p.eat("inner") }
+        else if !p.is_word("join") { return }
+        p.need("join")?
+        p.source()?
+        if cross { continue }
+        if p.eat("using") {
+            p.need_punct("(")?
+            loop {
+                let at = p.at()
+                let name = p.name()?
+                p.put(quote_name(name))
+                p.plan.refs.push(Ref { range: "", name, item: false, label: "", at })
+                if !p.eat_punct(",") { break }
+            }
+            p.need_punct(")")?
+        } else {
+            p.need("on")?
+            p.expr()?
+        }
+    }
+}
+
+priv fn P.source(mut p: P) fails { Refused } {
+    if p.eat_punct("(") {
+        if !p.is_word("select") && !p.is_word("with") { fail p.no("a form of FROM that is not on the allowlist") }
+        let _ = p.query(false)?
+        p.need_punct(")")?
+        let _ = p.eat("as")
+        let name = p.name()?
+        p.put(quote_name(name))
+        p.plan.derived.push(move name)
+        // `s(a, b)` would give columns new names, and is refused by whatever has to follow.
+        return
+    }
+    let name = p.name()?
+    let schema: str = ""
+    if p.is_punct(".") {
+        p.next()
+        schema = name.clone()
+        name = p.name()?
+    }
+    if p.is_punct("(") || p.is_punct(".") { fail p.no("a function or a database name in FROM") }
+    p.put(if schema.len() > 0 { "${quote_name(schema)}.${quote_name(name)}" } else { quote_name(name) })
+    let range = name.clone()
+    if p.is_word("as") || p.is_name() {
+        let _ = p.eat("as")
+        range = p.name()?
+        p.put(quote_name(range))
+    }
+    if p.is_punct("(") { fail p.no("new column names in FROM") }
+    p.plan.tables.push(Table { schema, name, range })
+}
+
+// ---- Expressions
+
+priv fn P.expr(mut p: P) fails { Refused } {
+    p.deeper()?
+    loop {
+        p.operand()?
+        if !p.operator()? { break }
+    }
+    p.depth -= 1
+}
+
+/// What stands between two operands. False when the expression ends here.
+priv fn P.operator(mut p: P) -> bool fails { Refused } {
+    loop {
+        if p.is_punct("::") {
+            p.put("::")
+            p.next()
+            p.type_name()?
+            continue
+        }
+        if p.is_word("is") {
+            p.need("is")?
+            let _ = p.eat("not")
+            if p.eat("distinct") { p.need("from")?; return true }
+            if !p.eat("null") && !p.eat("true") && !p.eat("false") { fail p.no("a form of IS that is not on the allowlist") }
+            continue
+        }
+        if p.is_word("in") || (p.is_word("not") && p.peek_word(1, "in")) {
+            let _ = p.eat("not")
+            p.need("in")?
+            p.need_punct("(")?
+            if p.is_word("select") || p.is_word("with") { p.subquery(false)? } else {
+                loop { p.expr()?; if !p.eat_punct(",") { break } }
+            }
+            p.need_punct(")")?
+            continue
+        }
+        break
+    }
+    if p.kind() == Tok.Op {
+        if !bcloud.names.one_of(p.text(), OPERATORS) { fail p.no("an operator that is not on the allowlist") }
+        p.put(p.text().to_owned())
+        p.next()
+        return true
+    }
+    if p.eat("and") || p.eat("or") { return true }
+    if p.is_word("not") && (p.peek_word(1, "like") || p.peek_word(1, "ilike") || p.peek_word(1, "between")) { let _ = p.eat("not") }
+    p.eat("like") || p.eat("ilike") || p.eat("between") || p.eat("escape")
+}
+
+priv fn P.type_name(mut p: P) fails { Refused } {
+    if p.kind() == Tok.Word && p.text() == "double" {
+        p.need("double")?
+        return p.need("precision")?
+    }
+    if p.kind() != Tok.Word || !bcloud.names.one_of(p.text(), TYPES) { fail p.no("a type that is not on the allowlist") }
+    p.put(p.text().to_owned())
+    p.next()
+    if p.is_punct("(") {
+        p.need_punct("(")?
+        p.number()?
+        if p.eat_punct(",") { p.number()? }
+        p.need_punct(")")?
+    }
+    if p.is_punct("(") || p.is_punct(".") { fail p.no("a type that is not on the allowlist") }
+}
+
+/// A query inside an expression. Its `*` would compare or give out whole rows; only `EXISTS` never looks at them.
+priv fn P.subquery(mut p: P, exists: bool) fails { Refused } {
+    p.loose += 1
+    let held = p.aggregate
+    p.aggregate = 0
+    let items = p.query(false)?
+    p.aggregate = held
+    if exists { return }
+    for it in items { if it.star { fail p.no("a * in a subquery") } }
+}
+
+priv fn P.literal(mut p: P) { p.put("'${p.text().to_owned().replace("'", "''")}'"); p.next() }
+
+priv fn P.operand(mut p: P) fails { Refused } {
+    while p.is_word("not") || p.is_op("-") || p.is_op("+") { p.put(std.text.ascii_upper_str(p.text().to_owned())); p.next() }
+    if p.kind() == Tok.Text { p.literal(); return }
+    if p.kind() == Tok.Number { p.number()?; return }
+    if p.eat("null") || p.eat("true") || p.eat("false") { return }
+    if p.eat("case") {
+        if !p.is_word("when") { p.expr()? }
+        while p.eat("when") { p.expr()?; p.need("then")?; p.expr()? }
+        if p.eat("else") { p.expr()? }
+        return p.need("end")?
+    }
+    if p.eat("cast") {
+        p.need_punct("(")?
+        p.expr()?
+        p.need("as")?
+        p.type_name()?
+        return p.need_punct(")")?
+    }
+    if p.is_word("exists") {
+        p.need("exists")?
+        p.need_punct("(")?
+        p.subquery(true)?
+        return p.need_punct(")")?
+    }
+    if p.eat_punct("(") {
+        if p.is_word("select") || p.is_word("with") { p.subquery(false)? } else { p.expr()? }
+        return p.need_punct(")")?
+    }
+    if p.kind() != Tok.Word && p.kind() != Tok.Quoted { fail p.no("an expression that is not on the allowlist") }
+    if p.peek_punct(1, "(") { return p.call()? }
+    // `DATE '2024-01-31'`
+    if p.kind() == Tok.Word && p.i + 1 < p.toks.len() && p.toks[p.i + 1].kind == Tok.Text {
+        p.type_name()?
+        p.literal()
+        return
+    }
+    if p.is_word("current_date") || p.is_word("current_timestamp") { p.put(std.text.ascii_upper_str(p.text().to_owned())); p.next(); return }
+    let at = p.at()
+    let name = p.name()?
+    let range: str = ""
+    if p.is_punct(".") {
+        p.next()
+        range = name.clone()
+        name = p.name()?
+        if p.is_punct(".") || p.is_punct("(") { fail p.no("a name with a schema or a function with a schema") }
+    }
+    p.put(if range.len() > 0 { "${quote_name(range)}.${quote_name(name)}" } else { quote_name(name) })
+    if p.aggregate == 0 { p.loose += 1 }
+    p.plan.refs.push(Ref { range, name, item: false, label: "", at })
+}
+
+priv fn P.call(mut p: P) fails { Refused } {
+    // The same list for `lower`, `"lower"` and `U&"\006cower"`: the name decides, not its spelling.
+    let name = p.text().to_owned()
+    if name == "extract" && p.kind() == Tok.Word {
+        p.next()
+        p.put("EXTRACT")
+        p.need_punct("(")?
+        if p.kind() != Tok.Word || !bcloud.names.one_of(p.text(), EXTRACT_FIELDS) { fail p.no("a field that EXTRACT may not take") }
+        p.put(p.text().to_owned())
+        p.next()
+        p.need("from")?
+        p.expr()?
+        return p.need_punct(")")?
+    }
+    let sums = bcloud.names.one_of(name, AGGREGATES)
+    if !sums && !bcloud.names.one_of(name, FUNCTIONS) { fail p.no("a function that is not on the allowlist") }
+    p.next()
+    p.put(if name == "coalesce" || name == "nullif" { std.text.ascii_upper_str(name) } else { "pg_catalog.$name" })
+    p.need_punct("(")?
+    if name == "count" && p.is_op("*") {
+        p.put("*")
+        p.next()
+        return p.need_punct(")")?
+    }
+    if name == "now" { return p.need_punct(")")? }
+    if sums { p.aggregate += 1; let _ = p.eat("distinct") }
+    loop { p.expr()?; if !p.eat_punct(",") { break } }
+    if sums { p.aggregate -= 1 }
+    p.need_punct(")")?
+}
+
+// ---- The whole statement
+
+/// Reads one statement, or says why it may not run. `extra` are more sensitive column names.
+pub fn plan(text: str, extra: Vec<str>) -> Plan fails { Refused } {
+    let empty = Plan { kind: .Rows, sql: "", tables: [], derived: [], ctes: [], refs: [], aliases: [], nested: [], safe_numbers: [], ordered: false }
+    let p = P { toks: lex(text)?, i: 0, depth: 0, plan: move empty, loose: 0, aggregate: 0, nested_at: [], star: false }
+    if p.eat("show") {
+        p.plan.kind = .Setting
+        if p.kind() != Tok.Word || !bcloud.names.one_of(p.text(), SETTINGS) { fail p.no("a setting that is not on the allowlist") }
+        p.put(p.text().to_owned())
+        p.next()
+    } else {
+        if p.eat("explain") {
+            p.plan.kind = .Explain
+            if p.is_punct("(") && p.peek_word(1, "costs") {
+                p.need_punct("(")?
+                p.need("costs")?
+                if !p.eat("on") { p.need("off")? }
+                p.need_punct(")")?
+            }
+        }
+        if !p.is_word("select") && !p.is_word("with") && !p.is_punct("(") { fail p.no("only SELECT, WITH ... SELECT, EXPLAIN and SHOW may run") }
+        let items = p.query(true)?
+        if !p.star { p.plan.safe_numbers = [it.safe for it in items] }
+    }
+    if p.is_punct(";") { p.next() }
+    if p.kind() != Tok.End { fail p.no("more than one statement, or a form that is not on the allowlist") }
+    check_names(p, extra)?
+    let P { plan, .. } = move p
+    plan
+}
+
+/// The rules that need no catalog.
+priv fn check_names(p: P, extra: Vec<str>) fails { Refused } {
+    let plan = p.plan
+    for i in 0..plan.nested.len() { if bcloud.names.is_sensitive(plan.nested[i], extra) { fail Refused { why: "a sensitive column name inside a subquery", at: p.nested_at[i] } } }
+    for t in plan.tables { for o in plan.tables {
+        if t.range == o.range && (t.name != o.name || t.schema != o.schema) { fail Refused { why: "one name for two tables" } }
+    } }
+    for d in plan.derived { for t in plan.tables {
+        if t.range == d && !(t.name == d && t.schema == "" && plan.ctes.contains(d)) { fail Refused { why: "one name for a table and a subquery" } }
+    } }
+    let secret: Vec<str> = []
+    for r in plan.refs {
+        if r.range.len() == 0 && is_range(plan, r.name) { fail Refused { why: "a whole row as a value; write table.column if a column is meant", at: r.at } }
+        if r.range.len() > 0 && !is_range(plan, r.range) { fail Refused { why: "a column of a table that is not in FROM", at: r.at } }
+        if bcloud.names.is_sensitive(r.name, extra) { secret.push(r.name.clone()) }
+    }
+    check_secret_refs(plan, secret)?
+}
+
+priv fn is_range(plan: Plan, name: str) -> bool {
+    for t in plan.tables { if t.range == name { return true } }
+    plan.derived.contains(name)
+}
+
+/// Holds every use of the column names in `secret` against the one allowed form: alone in the outermost list.
+priv fn check_secret_refs(plan: Plan, secret: Vec<str>) fails { Refused } {
+    let hidden = secret.clone()
+    for r in plan.refs { if r.item && r.label.len() > 0 && secret.contains(r.name) { hidden.push(r.label.clone()) } }
+    for r in plan.refs {
+        if r.item {
+            if secret.contains(r.name) && plan.ordered { fail Refused { why: "a sensitive column together with DISTINCT, a set operation or ORDER BY a position", at: r.at } }
+        } else if hidden.contains(r.name) { fail Refused { why: "a sensitive column outside the select list", at: r.at } }
+    }
+}
+
+// ---- Against the catalog
+
+/// A column as the catalog knows it. `secret` holds for its own name and for what a view takes it from.
+pub struct Column { pub name: str, pub secret: bool }
+pub struct Resolved { pub range: str, pub columns: Vec<Column> }
+
+/// The rules that need the real columns. `row_functions` are those aliases of the statement that are also the
+/// name of a function that takes a row: `s.to_json` would call it.
+pub fn check_catalog(plan: Plan, tables: Vec<Resolved>, row_functions: Vec<str>) fails { Refused } {
+    let secret: Vec<str> = []
+    for t in tables { for c in t.columns { if c.secret { secret.push(c.name.clone()) } } }
+    for r in plan.refs {
+        let own: Option<u64> = .None
+        for i in 0..tables.len() { if r.range.len() > 0 && tables[i].range == r.range { own = .Some(i) } }
+        let known = false
+        if own is .Some(i) { for c in tables[i].columns { if c.name == r.name { known = true } } } else {
+            known = plan.aliases.contains(r.name) || plan.nested.contains(r.name)
+            for t in tables { for c in t.columns { if c.name == r.name { known = true } } }
+            if r.range.len() > 0 && row_functions.contains(r.name) { fail Refused { why: "a function call written as a column", at: r.at } }
+        }
+        if !known { fail Refused { why: "a column that none of the tables has", at: r.at } }
+    }
+    check_secret_refs(plan, secret)?
+}

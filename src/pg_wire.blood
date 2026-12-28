@@ -1,0 +1,218 @@
+namespace bcloud.pg
+
+// The PostgreSQL wire protocol, version 3: frames, and the login by SCRAM-SHA-256, MD5 or trust. A length from the
+// server is held against a limit before a byte of the frame is kept.
+
+/// One frame. A row longer than this is refused.
+const MAX_FRAME: u64 = 8_388_608
+const MAX_LOGIN_FRAME: u64 = 65_536
+/// Everything one session may receive.
+const MAX_SESSION: u64 = 67_108_864
+const MIN_ITERATIONS: u64 = 4096
+const MAX_ITERATIONS: u64 = 1_000_000
+
+priv struct Frame { tag: u8, body: Vec<u8> }
+
+/// What a connection has received and not used yet.
+priv struct Inbox { rx: std.bytes.Bytes, seen: u64, limit: u64 }
+priv fn new_inbox() -> Inbox { Inbox { rx: std.bytes.Bytes.new(), seen: 0, limit: MAX_LOGIN_FRAME } }
+
+priv fn broken(why: str) -> PgError { PgError { code: "protocol", why: why.clone() } }
+priv fn lost() -> PgError { PgError { code: "connection", why: "the connection to the server broke" } }
+
+priv fn fill(fd: std.os.Fd, mut inbox: Inbox, n: u64) needs { std.sys.Net } fails { PgError } {
+    while inbox.rx.len() < n {
+        let want = std.num.min(n - inbox.rx.len(), 65_536)
+        let got = std.sys.Net.recv_upto(fd, mut inbox.rx, want) catch { std.sys.IoError { .. } => fail lost() }
+        if got == 0 { fail lost() }
+    }
+}
+
+priv fn receive(fd: std.os.Fd, mut inbox: Inbox) -> Frame needs { std.sys.Net } fails { PgError } {
+    fill(fd, mut inbox, 5)?
+    let r = std.bytes.Reader.new(inbox.rx.view_of())
+    let tag = r.u8() ?? 0
+    let len = (r.u32_be() ?? 0).to_u64()
+    if len < 4 || len - 4 > inbox.limit { fail broken("the server sent a frame with an impossible length") }
+    inbox.seen += len + 1
+    if inbox.seen > MAX_SESSION { fail PgError { code: "too_large", why: "the server sent more than 64 MiB; ask for less" } }
+    inbox.rx.consume(5)
+    let size = len - 4
+    fill(fd, mut inbox, size)?
+    let body = inbox.rx.view_of()[0..size].to_vec()
+    inbox.rx.consume(size)
+    Frame { tag, body }
+}
+
+priv fn send(fd: std.os.Fd, tag: u8, body: [u8]) needs { std.sys.Net } fails { PgError } {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 5)
+    if tag != 0 { out.push_byte(tag) }
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body)
+    std.sys.Net.send(fd, out.view_of()) catch { std.sys.IoError { .. } => fail lost() }
+}
+
+priv fn send_text(fd: std.os.Fd, tag: u8, s: str) needs { std.sys.Net } fails { PgError } {
+    let body = std.bytes.Bytes.new()
+    body.push_str(s)
+    body.push_byte(0)
+    send(fd, tag, body.view_of())?
+}
+
+/// Text up to the next NUL byte.
+priv fn cstr(body: [u8], mut at: u64) -> str fails { PgError } {
+    let end = std.bytes.find_byte(body, at, body.len(), 0)
+    if end == body.len() { fail broken("the server sent a text without an end") }
+    let s = std.text.from_utf8_lossy(body[at..end])
+    at = end + 1
+    s
+}
+
+/// Keeps the SQLSTATE of an error and drops everything else in it.
+priv fn server_error(body: [u8]) -> PgError {
+    let state: str = ""
+    let at: u64 = 0
+    while at < body.len() && body[at] != 0 {
+        let field = body[at]
+        at += 1
+        let value = cstr(body, mut at) ?? ""
+        if field == 'C' { state = value.clone() }
+        if value.len() == 0 { break }
+    }
+    let good = state.len() == 5
+    for i in 0..state.len() { if !std.text.is_ascii_upper(state.byte(i)) && !std.text.is_ascii_digit(state.byte(i)) { good = false } }
+    if !good { state = "XX000" }
+    let why = match state {
+        "28P01" | "28000" => "the login was refused",
+        "3D000" => "there is no such database",
+        "42P01" => "there is no such table",
+        "42703" => "there is no such column",
+        "42501" => "this user may not read that",
+        "42883" => "a function or operator does not fit its types",
+        "42601" => "a syntax error",
+        "57014" => "the statement took too long",
+        "25006" => "the session is read only",
+        "53300" => "the server has no free connection",
+        _ => "the server reported an error",
+    }
+    PgError { code: "server", why: "$why (SQLSTATE $state)" }
+}
+
+// ---- Login
+
+/// Where the login stands. Only `Proven`, `Hashed` and an untouched `Start` may be told that the login is done.
+priv enum Login { Start, Hashed, First { bare: str, nonce: str }, Final { signature: str }, Proven, Done }
+
+pub struct ScramProof { pub proof: str, pub signature: str }
+
+/// RFC 5802 with SHA-256: the proof of the client and the signature that the server has to answer with.
+pub fn scram_proof(password: str, salt: [u8], iterations: u32, message: str) -> ScramProof fails { PgError } {
+    let salted = std.crypto.pbkdf2_hmac_sha256(password, salt, iterations, 32) catch { _ => fail broken("the server asked for an impossible key derivation") }
+    let client_key = std.crypto.hmac_sha256(salted, "Client Key")
+    let stored = std.crypto.sha256(client_key)
+    let mine = std.crypto.hmac_sha256(stored, message)
+    let proof: Vec<u8> = []
+    for i in 0u64..32 { proof.push(client_key[i] ^ mine[i]) }
+    let server_key = std.crypto.hmac_sha256(salted, "Server Key")
+    let theirs = std.crypto.hmac_sha256(server_key, message)
+    ScramProof { proof: std.enc.base64_str(proof, std.enc.Base64.Standard), signature: std.enc.base64_str(theirs, std.enc.Base64.Standard) }
+}
+
+pub fn md5_answer(user: str, password: str, salt: [u8]) -> str {
+    let inner = std.enc.hex_str(std.crypto.md5("$password$user"))
+    let salted = std.bytes.Bytes.new()
+    salted.push_str(inner)
+    salted.push_bytes(salt)
+    "md5${std.enc.hex_str(std.crypto.md5(salted.view_of()))}"
+}
+
+/// The value of `k=` in a SCRAM message.
+priv fn attribute(message: str, key: str) -> str {
+    for part in message.split(",") { if part.starts_with(key) { return part[key.len()..].clone() } }
+    ""
+}
+
+/// Answers one `R` message.
+priv fn login_step(fd: std.os.Fd, dsn: Dsn, state: Login, body: [u8]) -> Login needs { std.sys.Net, std.sys.Random } fails { PgError } {
+    let r = std.bytes.Reader.new(body)
+    let .Some(kind) = r.u32_be() else { fail broken("the server sent a login message that is too short") }
+    let rest = body[4..]
+    if kind == 0 {
+        // A server that asked for a proof and never gave its own is not the server it says it is.
+        if state is .Start | .Hashed | .Proven { return .Done }
+        fail broken("the server ended the login before it proved itself")
+    }
+    if kind == 5 && state is .Start {
+        if rest.len() != 4 { fail broken("the server sent a bad MD5 salt") }
+        if !is_loopback(dsn.host) { fail PgError { code: "weak_login", why: "MD5 logins are for this machine only" } }
+        send_text(fd, 'p', md5_answer(dsn.user, dsn.password, rest))?
+        return .Hashed
+    }
+    if kind == 10 && state is .Start {
+        let at: u64 = 0
+        let offered = false
+        while at < rest.len() && rest[at] != 0 { if cstr(rest, mut at)? == "SCRAM-SHA-256" { offered = true } }
+        if !offered { fail PgError { code: "weak_login", why: "the server does not offer SCRAM-SHA-256" } }
+        let drawn = std.sys.Random.bytes(18) catch { _ => fail PgError { code: "internal", why: "no random numbers" } }
+        let nonce = std.enc.base64_str(drawn, std.enc.Base64.Standard)
+        let bare = "n=,r=$nonce"
+        let first = "n,,$bare"
+        let out = std.bytes.Bytes.new()
+        out.push_str("SCRAM-SHA-256")
+        out.push_byte(0)
+        out.push_u32_be(first.len().to_u32())
+        out.push_str(first)
+        send(fd, 'p', out.view_of())?
+        return .First { bare, nonce }
+    }
+    if kind == 11 && state is .First { bare, nonce } {
+        let message = std.text.from_utf8(rest.to_vec()) catch { std.Malformed { .. } => fail broken("the server sent a bad SCRAM message") }
+        let theirs = attribute(message, "r=")
+        if !theirs.starts_with(nonce) || theirs.len() == nonce.len() { fail broken("the server did not answer to this login") }
+        let salt = std.enc.base64_decode_vec(std.bytes.of_str(attribute(message, "s=")), std.enc.Base64.Standard) catch { std.Malformed { .. } => fail broken("the server sent a bad SCRAM salt") }
+        let rounds = std.num.parse_u64(attribute(message, "i=")) ?? 0
+        if salt.len() == 0 || rounds < MIN_ITERATIONS || rounds > MAX_ITERATIONS { fail broken("the server asked for a weak or an endless key derivation") }
+        let closing = "c=biws,r=$theirs"
+        let made = scram_proof(dsn.password, salt, rounds.to_u32(), "$bare,$message,$closing")?
+        send(fd, 'p', "$closing,p=${made.proof}")?
+        return .Final { signature: made.signature }
+    }
+    if kind == 12 && state is .Final { signature } {
+        let message = std.text.from_utf8_lossy(rest)
+        if attribute(message, "v=") != signature { fail broken("the server could not prove that it knows the password") }
+        return .Proven
+    }
+    if kind == 3 { fail PgError { code: "weak_login", why: "the server asks for the password in clear text" } }
+    fail broken("the server sent an unknown or misplaced login message")
+}
+
+/// From the first byte to the first `ReadyForQuery`.
+priv fn login(fd: std.os.Fd, mut inbox: Inbox, dsn: Dsn) needs { std.sys.Net, std.sys.Random } fails { PgError } {
+    let hello = std.bytes.Bytes.new()
+    hello.push_u32_be(196_608)
+    for part in ["user", dsn.user.clone(), "database", dsn.database.clone(), "client_encoding", "UTF8", "application_name", "bcloud"] {
+        hello.push_str(part)
+        hello.push_byte(0)
+    }
+    hello.push_byte(0)
+    send(fd, 0, hello.view_of())?
+    let state = Login.Start
+    loop {
+        let f = receive(fd, mut inbox)?
+        if f.tag == 'R' && !(state is .Done) { state = login_step(fd, dsn, state, f.body)? }
+        else if f.tag == 'E' { fail server_error(f.body) }
+        else if f.tag == 'Z' && state is .Done { break }
+        else if f.tag == 'N' || ((f.tag == 'S' || f.tag == 'K') && state is .Done) { continue }
+        else { fail broken("the server sent a message that has no place in a login") }
+    }
+    inbox.limit = MAX_FRAME
+}
+
+test "pg: SCRAM-SHA-256 as in RFC 7677" {
+    let salt = std.enc.base64_decode_vec(std.bytes.of_str("W22ZaJ0SNY7soEsUEjb6gQ=="), std.enc.Base64.Standard)?
+    let nonce = "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0"
+    let message = "n=user,r=rOprNGfwEbeRWgbNEkqO,r=$nonce,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=$nonce"
+    let made = scram_proof("pencil", salt, 4096, message)?
+    std.test.assert_eq("proof", made.proof, "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+    std.test.assert_eq("signature", made.signature, "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+}

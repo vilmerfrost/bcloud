@@ -1,0 +1,68 @@
+namespace bcloud.config
+
+// `bcloud.toml` in the root. All of it is optional, and it only ever widens what is allowed by naming it.
+
+pub struct Config {
+    /// Database hosts besides this machine, exactly as they stand in the connection URL.
+    pub allowed_db_hosts: Vec<str> = [],
+    /// `host:port` of Docker daemons besides the local socket.
+    pub allowed_docker_hosts: Vec<str> = [],
+    pub sensitive_columns: Vec<str> = [],
+    pub required_env_keys: Vec<str> = [],
+    pub max_rows: u64 = 200,
+}
+
+/// `why` never repeats a part of the file.
+pub struct BadConfig { pub why: str }
+
+const NAME: str = "bcloud.toml"
+const MAX_BYTES: u64 = 262_144
+const MAX_ROWS: u64 = 1000
+
+priv fn names(v: toml.Value) -> Vec<str> fails { BadConfig } {
+    let .Array { items } = v else { fail BadConfig { why: "bcloud.toml: a list of strings was expected" } }
+    let out: Vec<str> = []
+    for item in items {
+        let .Str { v: name } = item else { fail BadConfig { why: "bcloud.toml: a list of strings was expected" } }
+        if name.trim().len() == 0 || name.contains("*") { fail BadConfig { why: "bcloud.toml: an entry is empty or has a wildcard" } }
+        out.push(name.trim())
+    }
+    out
+}
+
+pub fn parse(text: str) -> Config fails { BadConfig } {
+    let doc = toml.parse(text) catch { e => { let _ = e; fail BadConfig { why: "bcloud.toml is not valid TOML" } } }
+    let .Table { entries } = doc else { fail BadConfig { why: "bcloud.toml is not a table" } }
+    let c = Config {}
+    for e in entries {
+        if e.key == "allowed_db_hosts" { c.allowed_db_hosts = names(e.value)? }
+        else if e.key == "allowed_docker_hosts" { c.allowed_docker_hosts = names(e.value)? }
+        else if e.key == "sensitive_columns" { c.sensitive_columns = names(e.value)? }
+        else if e.key == "required_env_keys" { c.required_env_keys = names(e.value)? }
+        else if e.key == "max_rows" {
+            let .Int { v } = e.value else { fail BadConfig { why: "bcloud.toml: max_rows is not a number" } }
+            if v < 1 || v > MAX_ROWS.to_i64() { fail BadConfig { why: "bcloud.toml: max_rows has to be from 1 to 1000" } }
+            c.max_rows = v.to_u64()
+        } else { fail BadConfig { why: "bcloud.toml has a key that bcloud does not know" } }
+    }
+    c
+}
+
+/// Reads `bcloud.toml` in `root`; without one, only this machine is allowed. A file that is there and cannot be
+/// read is an error, never a silent default.
+pub fn load(root: str) -> Config needs { std.sys.Fs } fails { BadConfig } {
+    let file = try { bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy.default(), root, NAME, MAX_BYTES)? } catch {
+        bsafe.pinned.PinnedError.NotFound => return Config {},
+        e => fail BadConfig { why: "bcloud.toml: ${e.message()}" },
+    }
+    let text = std.text.from_utf8(file.bytes) catch { std.Malformed { .. } => fail BadConfig { why: "bcloud.toml is not UTF-8" } }
+    parse(text)?
+}
+
+test "config: known keys only" {
+    let c = parse("allowed_db_hosts = [\"db.example.com\"]\nmax_rows = 5\n")?
+    assert c.allowed_db_hosts == ["db.example.com"] && c.max_rows == 5
+    for bad in ["allowed_db_host = []", "max_rows = 0", "max_rows = \"x\"", "allowed_db_hosts = [\"*\"]", "= 3"] {
+        assert try { let _ = parse(bad)?; false } catch { BadConfig { .. } => true }
+    }
+}

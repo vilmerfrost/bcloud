@@ -1,0 +1,89 @@
+namespace bcloud.sql
+
+priv fn passes(sql: str) -> bool { try { let _ = plan(sql, [])?; true } catch { Refused { .. } => false } }
+priv fn rewritten(sql: str) -> str { try { plan(sql, [])?.sql.clone() } catch { e => e.message() } }
+
+test "sql: what may run" {
+    for q in [
+        "SELECT 1", "select id, comment, author_id from posts", "SELECT * FROM users;", "SELECT u.* FROM public.users AS u",
+        "SELECT id, password_hash FROM users", "SELECT password_hash AS note FROM users ORDER BY id",
+        "SELECT count(*), max(id), round(avg(total), 2) FROM orders WHERE created_at >= DATE '2024-01-01'",
+        "WITH recent AS (SELECT id, created_at::date AS day FROM orders) SELECT day, count(*) AS n FROM recent GROUP BY day ORDER BY n DESC NULLS LAST LIMIT 10 OFFSET 5",
+        "SELECT o.id FROM orders o JOIN users u ON u.id = o.user_id LEFT OUTER JOIN carts c USING (user_id) WHERE u.email LIKE '%@example.com' AND o.total NOT IN (1, 2)",
+        "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.a_id = a.id) OR id IN (SELECT a_id FROM c)",
+        "SELECT CASE WHEN id > 3 THEN 'x''y' ELSE lower(name) END AS k FROM t WHERE id IS NOT NULL AND (n IS DISTINCT FROM 4)",
+        "SELECT id FROM a UNION ALL SELECT id FROM b", "EXPLAIN SELECT id FROM t", "EXPLAIN (COSTS OFF) SELECT id FROM t", "SHOW server_version",
+        "SELECT extract(year from created_at) FROM t -- the end", "SELECT /* a /* nested */ comment */ id FROM t", "SELECT $$$$it's$$$$ AS x",
+        "SELECT cast(id AS text) FROM t", "SELECT coalesce(name, 'none') FROM t", "SELECT \"Id\" FROM \"My Table\"", "SELECT DISTINCT kind FROM t",
+        "SELECT id FROM t WHERE id BETWEEN 1 AND 3 AND name ILIKE 'a%' ESCAPE '!'", "SELECT now()", "SELECT -id FROM t",
+    ] { std.test.assert_eq(q, passes(q), true) }
+}
+
+test "sql: what may not" {
+    for q in [
+        "", ";", "INSERT INTO t VALUES (1)", "UPDATE t SET a = 1", "DELETE FROM t", "DROP TABLE t", "COPY t TO STDOUT", "CALL f()", "DO $$$$ $$$$", "SET a = 1",
+        "TRUNCATE t", "SELECT 1; DROP TABLE t", "SELECT 1;;", "WITH x AS (DELETE FROM t RETURNING id) SELECT id FROM x", "SELECT id INTO u FROM t",
+        "SELECT id FROM t FOR UPDATE", "EXPLAIN ANALYZE SELECT 1", "EXPLAIN (ANALYZE) SELECT 1", "EXPLAIN (COSTS OFF, ANALYZE) SELECT 1", "SHOW ALL",
+        "SHOW primary_conninfo", "TABLE users", "VALUES (1)", "PREPARE p AS SELECT 1", "EXECUTE p", "SELECT 1 /* open", "SELECT 'open", "SELECT \"open",
+        "SELECT $1", "SELECT $$a$$ x", "SELECT E'\\' || pg_read_file(1) --'", "SELECT B'1'", "SELECT id FROM t WHERE a @> b", "SELECT data->>'token' FROM t", "SELECT data#>>'{a}' FROM t",
+        // functions
+        "SELECT pg_read_file('/etc/passwd')", "SELECT U&\"pg_\\0072ead_file\"('/etc/passwd')", "SELECT U&\"pg!0072ead_file\" UESCAPE '!' ('/etc/passwd')",
+        "SELECT \"pg_read_file\"('x')", "SELECT pg_catalog.pg_read_file('x')", "SELECT database_to_xml(true, true, '')", "SELECT query_to_xml('select 1', true, true, '')",
+        "SELECT lo_import('/etc/passwd')", "SELECT * FROM dblink('x', 'y')", "SELECT dblink('x')", "SELECT row_to_json(u) FROM users u", "SELECT to_json(id) FROM t",
+        "SELECT to_jsonb(id) FROM t", "SELECT json_agg(u) FROM users u", "SELECT string_agg(name, ',') FROM t", "SELECT ascii(name) FROM t", "SELECT current_setting('x')",
+        "SELECT md5(name) FROM t", "SELECT count(id) FILTER (WHERE id > 1) FROM t", "SELECT sum(id) OVER () FROM t", "SELECT generate_series(1, 10)", "SELECT pg_sleep(1)",
+        // rows as values
+        "SELECT u FROM users u", "SELECT users FROM users", "SELECT users::text FROM users", "SELECT (users)::text FROM users", "SELECT count(u) FROM users u",
+        "SELECT (u.*)::text FROM users u", "SELECT ROW(u.*) FROM users u", "SELECT (u).password FROM users u", "SELECT id FROM users u WHERE u::text LIKE '%a%'",
+        "SELECT ARRAY(SELECT password FROM users)", "SELECT id FROM t WHERE 'x' IN (SELECT * FROM users)", "SELECT * FROM users NATURAL JOIN t",
+        // sensitive columns anywhere but alone in the outer list
+        "SELECT name FROM t UNION ALL SELECT password_hash FROM users", "SELECT password_hash FROM users INTERSECT SELECT 'x'", "SELECT DISTINCT password_hash FROM users",
+        "SELECT length(password_hash) FROM users", "SELECT password_hash::text FROM users", "SELECT password_hash || '' FROM users", "SELECT (password_hash) FROM users",
+        "SELECT id FROM users WHERE password_hash LIKE 'a%'", "SELECT id FROM users ORDER BY password_hash", "SELECT password_hash AS p FROM users ORDER BY p",
+        "SELECT password_hash FROM users ORDER BY 1", "SELECT password_hash FROM users ORDER BY (1)", "SELECT * FROM users ORDER BY 3", "SELECT count(*) FROM users GROUP BY token",
+        "SELECT p FROM (SELECT password_hash AS p FROM users) s", "WITH c AS (SELECT password_hash AS p FROM users) SELECT p FROM c", "WITH c(p) AS (SELECT id FROM users) SELECT p FROM c",
+        "SELECT c FROM users u(a, b, c)", "SELECT c FROM users AS count(a, b, c)", "SELECT id FROM (SELECT id FROM users) s(a)", "SELECT max(password_hash) FROM users",
+        "SELECT CASE WHEN password_hash > 'm' THEN 1 END FROM users", "SELECT (SELECT password_hash FROM users LIMIT 1)", "SELECT id FROM users JOIN t USING (password_hash)",
+        "SELECT id FROM (SELECT * FROM users ORDER BY 3) s", "SELECT id FROM (SELECT * FROM a UNION SELECT * FROM b) s", "SELECT U&\"p\\0061ssword\"::text FROM users",
+        // the system's own tables
+        "SELECT * FROM pg_stats", "SELECT * FROM pg_catalog.pg_authid", "SELECT * FROM information_schema.columns", "SELECT rolpassword FROM pg_authid", "SELECT * FROM \"pg_shadow\"",
+        // names
+        "SELECT x.id FROM t", "SELECT a.b.c FROM t", "SELECT id::regclass FROM t", "SELECT id::public.thing FROM t", "SELECT a.id FROM users a, t WHERE id IN (SELECT a.x FROM t a)",
+        "SELECT id COLLATE \"C\" FROM t", "SELECT 1 LIMIT (SELECT 1)", "SELECT id FROM t LIMIT ALL",
+    ] { std.test.assert_eq(q, passes(q), false) }
+}
+
+test "sql: the statement is written anew" {
+    std.test.assert_eq("names", rewritten("sElEcT Count(*) , \"Id\" fRoM Public.Users -- x"), "SELECT pg_catalog.count ( * ) , \"Id\" FROM \"public\".\"users\"")
+    std.test.assert_eq("text", rewritten("SELECT E'a''b', $$x$$c'd$$x$$, U&'\\0041'"), "SELECT 'a''b' , 'c''d' , 'A'")
+    std.test.assert_eq("unicode", rewritten("SELECT U&\"\\0063ount\"(id) FROM t"), "SELECT pg_catalog.count ( \"id\" ) FROM \"t\"")
+}
+
+test "sql: which numbers are safe" {
+    assert plan("SELECT count(*), sum(id) + 1, id, length(name), max(id), 7, (SELECT max(id) FROM t) FROM t", [])?.safe_numbers == [true, true, false, false, true, true, false]
+    assert plan("SELECT count(*) FROM a UNION ALL SELECT id FROM b", [])?.safe_numbers == [false]
+    assert plan("SELECT count(*) FROM a UNION ALL (SELECT sum(n) FROM b)", [])?.safe_numbers == [true]
+    assert plan("SELECT *, count(*) FROM a", [])?.safe_numbers.len() == 0
+}
+
+test "sql: against the catalog" {
+    let view_ = Resolved { range: "v", columns: [Column { name: "id", secret: false }, Column { name: "note", secret: true }] }
+    let check = plan("SELECT id, note FROM v WHERE id > 3", [])?
+    check_catalog(check, [view_.clone()], [])?
+    for q in ["SELECT id FROM v WHERE note LIKE 'a%'", "SELECT max(note) FROM v", "SELECT note AS n FROM v ORDER BY n", "SELECT note FROM v ORDER BY 1",
+        "SELECT id FROM v UNION ALL SELECT note FROM v", "SELECT v.to_json FROM v", "SELECT n FROM (SELECT note AS n FROM v) s", "SELECT count(*) FROM v WHERE v.to_jsonb IS NULL",
+        "SELECT s.to_json FROM (SELECT id, 1 AS to_json FROM v) s", "SELECT ctid FROM v"] {
+        let p = plan(q, [])?
+        let held = try { check_catalog(p, [view_.clone()], ["to_json"])?; false } catch { Refused { .. } => true }
+        std.test.assert_eq(q, held, true)
+    }
+}
+
+test "sql: hostile sizes" {
+    let deep: str = "SELECT "
+    for _ in 0u64..5000 { deep.push("(") }
+    assert !passes(deep)
+    let long: str = "SELECT 1"
+    for _ in 0u64..20000 { long.push(" + 1") }
+    assert !passes(long)
+}

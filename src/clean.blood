@@ -1,0 +1,135 @@
+namespace bcloud.clean
+
+// The last step in front of every output. Each part of an answer is already free of secrets when it gets here;
+// this step does not trust that.
+
+pub const MARK: str = "[REDACTED]"
+
+pub fn text(s: str) -> str { bsafe.redact.redact(s) }
+
+/// Redacts a JSON document text by text, because redaction of the whole could take brackets, or everything after an
+/// `Authorization:`, with it. What cannot be read as JSON is not given out: `withheld` stands in its place.
+pub fn json(doc: str, withheld: str) -> str {
+    match try std.json.Value.parse(doc) { .Ok(v) => leaves(v).encode(), .Err(_) => withheld.clone() }
+}
+
+priv fn leaves(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                let hide = values[i].is_str() && bsafe.redact.is_secret_key(keys[i])
+                vs.push(if hide { std.json.Value.Str { value: MARK } } else { leaves(values[i]) })
+                ks.push(text(keys[i]))
+            }
+            std.json.Value.Object { keys: ks.items, values: vs.items }
+        }
+        .List { .. } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(leaves(x)) } }
+            std.json.Value.List { items: out.items }
+        }
+        .Str { value } => {
+            // The answer of an MCP tool is a JSON document inside a string.
+            if value.starts_with("{") { match try std.json.Value.parse(value) { .Ok(inner) => { return std.json.Value.Str { value: leaves(inner).encode() } }, .Err(_) => () } }
+            std.json.Value.Str { value: text(value) }
+        }
+        _ => v.clone(),
+    }
+}
+
+/// A JSON string literal.
+pub fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A JSON array of strings.
+pub fn quote_all(items: Vec<str>) -> str { "[${std.text.join([quote(x) for x in items], ",")}]" }
+
+/// Without control bytes, so that text from outside can neither move the cursor nor forge a line.
+pub fn one_line(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' { out.push_str("\\n") } else if b == '\t' { out.push_byte(' ') } else if b >= ' ' && b != 127 { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---- Random looking text
+
+priv fn is_token_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '+' || b == '/' || b == '=' }
+
+/// Shannon entropy in bits for each byte.
+priv fn entropy(s: str) -> f64 {
+    let counts: Vec<u64> = Vec.filled(256, 0)
+    for i in 0..s.len() { counts[s.byte(i).to_u64()] += 1 }
+    let total: f64 = 0.0
+    let n = s.len().to_f64()
+    for c in counts { if c > 0 { let p = c.to_f64() / n; total = total - p * std.f64.log2(p) } }
+    total
+}
+
+/// Whether a run of letters and digits looks drawn at random. `strict` also takes one-case text such as hex, as is
+/// right for a log line; without it, both cases and a digit have to be there.
+pub fn looks_random(s: str, strict: bool) -> bool {
+    if s.len() < 20 { return false }
+    let up = false
+    let low = false
+    let digit = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_upper(b) { up = true } else if std.text.is_ascii_lower(b) { low = true } else if std.text.is_ascii_digit(b) { digit = true }
+    }
+    if !digit || !(up || low) { return false }
+    if s.contains("/") && !(up && low) { return false }
+    if !strict && !(up && low) { return false }
+    entropy(s) >= 3.0
+}
+
+/// Replaces the random looking runs of a text.
+pub fn mask_random(s: str, strict: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        while i < s.len() && is_token_byte(s.byte(i)) { i += 1 }
+        if i > from {
+            let run = s[from..i].clone()
+            if looks_random(run, strict) { out.push_str(MARK) } else { out.push_str(run) }
+        }
+        if i < s.len() && !is_token_byte(s.byte(i)) { out.push_byte(s.byte(i)); i += 1 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Replaces every known secret in a text, longest first so that no tail stays behind.
+pub fn mask_known(s: str, secrets: Vec<str>) -> str {
+    let list = [x.clone() for x in secrets if x.len() >= 4]
+    list.sort_by({ (a: str, b: str) -> std.Ordering => b.len().cmp(a.len()) })
+    let out = s.clone()
+    for x in list { if out.contains(x) { out = out.replace(x, MARK) } }
+    out
+}
+
+test "clean: random runs" {
+    assert mask_random("got Zk3fQ9xLm2Vb7Tn4Rw8Y ok", false) == "got [REDACTED] ok"
+    assert mask_random("id 9f86d081884c7d659a2feaa0c55ad015 x", true) == "id [REDACTED] x"
+    for s in ["2024-01-31T10:00:00Z", "a plain comment with words", "/usr/lib/python3/site-packages/x", "ConfigurationManagerFactory"] {
+        std.test.assert_eq(s, mask_random(s, true), s)
+    }
+    assert mask_known("a hunter22x b", ["hunter22", "hunter22x"]) == "a [REDACTED] b"
+}
+
+test "clean: json stays json or goes" {
+    let d = r#"{"rows":[{"id":1,"password":"[REDACTED]"}],"columns":["id","password"]}"#
+    assert json(d, "{}") == d
+    let leak = json(r#"{"note":"postgres://u:hunter22@h/db"}"#, "{}")
+    assert !leak.contains("hunter22")
+    let log = r#"{"log":"Authorization: Bearer abcdefgh\nready","n":-1.50}"#
+    assert json(log, "{}") == r#"{"log":"Authorization: [REDACTED]\nready","n":-1.50}"#
+    assert json("{", "gone") == "gone"
+}

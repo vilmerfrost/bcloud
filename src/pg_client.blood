@@ -1,0 +1,435 @@
+namespace bcloud.pg
+
+// Runs one statement and gives back a table without secrets.
+//
+// 1. `bcloud.sql.plan` reads the statement. What it refuses never reaches a socket.
+// 2. The session is made read only, and the server has to confirm it.
+// 3. The catalog tells the real columns of every table in the statement, and views are followed to the tables
+//    below them: PostgreSQL names the view as the origin of its columns, not the table, so a view that renames
+//    `password_hash` to `note` would look harmless otherwise.
+// 4. The statement is parsed by the server, which names the origin (`table_oid`, `attnum`) of every output column.
+//    A column is shown when its origin is known and harmless, or when it is a number made by aggregates only.
+// 5. Only then it runs. Each value goes through the redactor on its way out.
+
+pub struct OutColumn { pub name: str, pub hidden: str = "", pub number: bool = false, priv label: bool = false }
+/// `.None` is NULL. A hidden column holds the redaction mark in every row, so that it does not even tell a NULL.
+pub struct Answer { pub columns: Vec<OutColumn>, pub rows: Vec<Vec<Option<str>>>, pub more: bool }
+
+priv struct Field { name: str, table: u32, attnum: i16, kind: u32 }
+priv struct Known { attnum: i64, name: str, secret: bool }
+/// A table or view with its columns, read once in a session.
+priv struct Relation { oid: u32, columns: Vec<Known> }
+priv struct Session { inbox: Inbox, relations: Vec<Relation>, extra: Vec<str> }
+
+const NUMBERS: [u32; 6] = [20, 21, 23, 700, 701, 1700]
+const BYTEA: u32 = 17
+const JSON: u32 = 114
+const JSONB: u32 = 3802
+const UUID: u32 = 2950
+/// Types from this number on are made by users: enums, but also rows with columns of their own.
+const FIRST_USER_OID: u32 = 16_384
+const MAX_VIEWS: u64 = 16
+const MAX_CELL: u64 = 4096
+const LIMIT_SECONDS: i64 = 30
+const MARK: str = "[REDACTED]"
+
+const SETUP: str = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY; SET default_transaction_read_only = on; SET standard_conforming_strings = on; SET statement_timeout = 15000; SET lock_timeout = 3000; SET idle_in_transaction_session_timeout = 30000"
+const BEGIN: str = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+
+priv fn is_number(oid: u32) -> bool { for n in NUMBERS { if n == oid { return true } }; false }
+
+// ---- Messages
+
+priv fn fields(body: [u8]) -> Vec<Field> fails { PgError } {
+    let head = std.bytes.Reader.new(body)
+    let n = (head.u16_be() ?? 0).to_u64()
+    let at: u64 = 2
+    let out: Vec<Field> = []
+    for _ in 0..n {
+        let name = cstr(body, mut at)?
+        let r = std.bytes.Reader.new(body[at..])
+        let table = r.u32_be()
+        let attnum = r.i16_be()
+        let kind = r.u32_be()
+        if r.skip(8) is .None { fail broken("the server sent a row description that is too short") }
+        out.push(Field { name, table: table ?? 0, attnum: attnum ?? 0, kind: kind ?? 0 })
+        at += 18
+    }
+    if at != body.len() { fail broken("the server sent a row description with a wrong count") }
+    out
+}
+
+priv fn cells(body: [u8]) -> Vec<Option<str>> fails { PgError } {
+    let r = std.bytes.Reader.new(body)
+    let n = (r.u16_be() ?? 0).to_u64()
+    let out: Vec<Option<str>> = []
+    for _ in 0..n {
+        let .Some(len) = r.i32_be() else { fail broken("the server sent a row that is too short") }
+        if len == -1 { out.push(.None); continue }
+        if len < 0 { fail broken("the server sent a value with an impossible length") }
+        let .Some(raw) = r.take(len.to_u64()) else { fail broken("the server sent a row that is too short") }
+        out.push(.Some(std.text.from_utf8_lossy(raw)))
+    }
+    if r.remaining() != 0 { fail broken("the server sent a row that is too long") }
+    out
+}
+
+/// Everything up to `ReadyForQuery`. A server error is raised after the last frame, so the session stays usable.
+priv struct Reply { fields: Vec<Field>, rows: Vec<Vec<Option<str>>>, more: bool }
+priv fn collect(fd: std.os.Fd, mut s: Session) -> Reply needs { std.sys.Net } fails { PgError } {
+    let out = Reply { fields: [], rows: [], more: false }
+    let failed: Option<PgError> = .None
+    loop {
+        let f = receive(fd, mut s.inbox)?
+        if f.tag == 'Z' { break }
+        if f.tag == 'T' { out.fields = fields(f.body)? }
+        else if f.tag == 'D' { out.rows.push(cells(f.body)?) }
+        else if f.tag == 's' { out.more = true }
+        else if f.tag == 'E' { if failed is .None { failed = .Some(server_error(f.body)) } }
+        else if f.tag == 'C' || f.tag == '1' || f.tag == '2' || f.tag == 'n' || f.tag == 't' || f.tag == 'N' || f.tag == 'S' || f.tag == 'I' { continue }
+        else { fail broken("the server sent a message that has no place in an answer") }
+    }
+    if move failed is .Some(e) { fail e }
+    out
+}
+
+/// Runs a statement of ours. `sql` holds nothing from outside but numbers and names that the lexer let through.
+priv fn ask(fd: std.os.Fd, mut s: Session, sql: str) -> Vec<Vec<Option<str>>> needs { std.sys.Net } fails { PgError } {
+    send_text(fd, 'Q', sql)?
+    collect(fd, mut s)?.rows
+}
+
+/// Lets the server parse a statement without running it, and gives the origin of each output column.
+priv fn describe(fd: std.os.Fd, mut s: Session, sql: str) -> Vec<Field> needs { std.sys.Net } fails { PgError } {
+    let parse = std.bytes.Bytes.new()
+    parse.push_byte(0)
+    parse.push_str(sql)
+    parse.push_byte(0)
+    parse.push_u16_be(0)
+    send(fd, 'P', parse.view_of())?
+    send(fd, 'D', b"S\0")?
+    send(fd, 'S', b"")?
+    collect(fd, mut s)?.fields
+}
+
+priv fn text_at(row: Vec<Option<str>>, i: u64) -> str {
+    if i < row.len() && row[i] is .Some(v) { v.clone() } else { "" }
+}
+priv fn oid_of(s: str) -> u32 { (std.num.parse_u64(s) ?? 0).to_u32() }
+
+// ---- Origins
+
+priv fn relation_index(s: Session, oid: u32) -> Option<u64> {
+    for i in 0..s.relations.len() { if s.relations[i].oid == oid { return .Some(i) } }
+    .None
+}
+
+/// Whether the column is secret. A column that nobody knows is.
+priv fn is_secret_origin(s: Session, oid: u32, attnum: i64) -> bool {
+    let .Some(i) = relation_index(s, oid) else { return true }
+    for c in s.relations[i].columns { if c.attnum == attnum { return c.secret } }
+    true
+}
+
+priv fn is_label_origin(s: Session, oid: u32, attnum: i64) -> bool {
+    let .Some(i) = relation_index(s, oid) else { return false }
+    for c in s.relations[i].columns { if c.attnum == attnum { return bcloud.names.is_label(c.name) } }
+    false
+}
+
+/// Reads a relation into the session, and before it all the views it stands on.
+priv fn learn(fd: std.os.Fd, mut s: Session, oid: u32, depth: u64) needs { std.sys.Net } fails { PgError } {
+    if relation_index(s, oid) is .Some(_) { return }
+    let head = ask(fd, mut s, "SELECT n.nspname, c.relname, c.relkind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = $oid /*bcloud:relation*/")?
+    if head.len() != 1 { fail broken("the server does not know its own table") }
+    let table = text_at(head[0], 1)
+    let kind = text_at(head[0], 2)
+    let small = bcloud.names.lower(text_at(head[0], 0))
+    // Statistics, sessions and roles: the catalog holds copies of user data and of passwords.
+    let system = small.starts_with("pg_") || small == "information_schema"
+    let plain = kind == "r" || kind == "p"
+    let view_ = kind == "v" || kind == "m"
+    let list = ask(fd, mut s, "SELECT a.attnum, a.attname, pg_catalog.to_jsonb(a)->>'attgenerated', a.atttypid FROM pg_catalog.pg_attribute a WHERE a.attrelid = $oid AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum /*bcloud:columns*/")?
+    let origins: Vec<Field> = []
+    if view_ && !system && depth < MAX_VIEWS {
+        // Without the right to see the definition, or with one that does not parse here, every column stays secret.
+        let _ = ask(fd, mut s, "SAVEPOINT view_origin")?
+        origins = try {
+            let def = ask(fd, mut s, "SELECT pg_catalog.pg_get_viewdef($oid) /*bcloud:view*/")?
+            if def.len() == 1 && text_at(def[0], 0).len() > 0 { describe(fd, mut s, text_at(def[0], 0))? } else { [] }
+        } catch { e => {
+            if e.code != "server" { fail e }
+            let _ = ask(fd, mut s, "ROLLBACK TO SAVEPOINT view_origin")?
+            []
+        } }
+        for f in origins { if f.table != 0 && f.table != oid { learn(fd, mut s, f.table, depth + 1)? } }
+    }
+    // `settings(key, value)`: the key says what the value is, and a statement can leave the key out.
+    let labelled = false
+    for row in list { if bcloud.names.is_label(text_at(row, 1)) { labelled = true } }
+    let columns: Vec<Known> = []
+    for row in list {
+        let attnum = std.num.parse_i64(text_at(row, 0)) ?? 0
+        let name = text_at(row, 1)
+        // A generated column is computed from others.
+        let secret = system || !(plain || view_) || text_at(row, 2) != "" || bcloud.names.is_sensitive(name, s.extra) || bcloud.names.is_vault_cell(table, name, s.extra) || (labelled && bcloud.names.is_value(name) && !is_number(oid_of(text_at(row, 3))))
+        if view_ && !secret {
+            // The columns of a view are the output columns of its query, in order.
+            let i = (attnum - 1).to_u64()
+            secret = attnum < 1 || i >= origins.len() || origins[i].table == 0 || origins[i].table == oid || is_secret_origin(s, origins[i].table, origins[i].attnum.to_i64())
+        }
+        columns.push(Known { attnum, name, secret })
+    }
+    s.relations.push(Relation { oid, columns })
+}
+
+/// Looks up every table of the statement and holds its column names against the catalog.
+priv fn check_tables(fd: std.os.Fd, mut s: Session, plan: bcloud.sql.Plan) needs { std.sys.Net } fails { PgError } {
+    let tables: Vec<bcloud.sql.Resolved> = []
+    for t in plan.tables {
+        let name = if t.schema.len() > 0 { "\"${t.schema}\".\"${t.name}\"" } else { "\"${t.name}\"" }
+        let found = ask(fd, mut s, "SELECT pg_catalog.to_regclass('$name')::pg_catalog.oid /*bcloud:find*/")?
+        let oid = if found.len() == 1 { oid_of(text_at(found[0], 0)) } else { 0 }
+        let common = t.schema.len() == 0 && plan.ctes.contains(t.name)
+        if oid == 0 {
+            if common { continue }
+            fail PgError { code: "server", why: "there is no such table (SQLSTATE 42P01)" }
+        }
+        if common { fail PgError { code: "sql_refused", why: "a WITH query has the name of a table" } }
+        learn(fd, mut s, oid, 0)?
+        let .Some(i) = relation_index(s, oid) else { fail broken("the server does not know its own table") }
+        tables.push(bcloud.sql.Resolved { range: t.range.clone(), columns: [bcloud.sql.Column { name: c.name.clone(), secret: c.secret } for c in s.relations[i].columns] })
+    }
+    // `s.to_json` calls `to_json(s)` when `s` has no such column.
+    let asked = ["'${r.name}'" for r in plan.refs if r.range.len() > 0]
+    let functions: Vec<str> = []
+    if asked.len() > 0 {
+        for row in ask(fd, mut s, "SELECT DISTINCT p.proname FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_type t ON t.oid = ANY (p.proargtypes) WHERE t.typtype IN ('c', 'p') AND p.proname IN (${std.text.join(asked, ", ")}) /*bcloud:functions*/")? { functions.push(text_at(row, 0)) }
+    }
+    try { bcloud.sql.check_catalog(plan, tables, functions)? } catch { e => fail PgError { code: "sql_refused", why: e.message() } }
+}
+
+/// Why a type made by users may not be shown, or an empty text.
+priv fn composite(fd: std.os.Fd, mut s: Session, oid: u32) -> bool needs { std.sys.Net } fails { PgError } {
+    if oid == 2249 || oid == 2287 { return true }
+    if oid < FIRST_USER_OID { return false }
+    let rows = ask(fd, mut s, "SELECT t.typtype, e.typtype FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_type e ON e.oid = t.typelem WHERE t.oid = $oid /*bcloud:type*/")?
+    if rows.len() != 1 { return true }
+    let own = text_at(rows[0], 0)
+    let part = text_at(rows[0], 1)
+    !(own == "e" || own == "b" || own == "r" || own == "m") || part == "c" || part == "d"
+}
+
+/// Decides for each output column whether it is shown, before the statement runs.
+priv fn judge(fd: std.os.Fd, mut s: Session, plan: bcloud.sql.Plan, list: Vec<Field>) -> Vec<OutColumn> needs { std.sys.Net } fails { PgError } {
+    let out: Vec<OutColumn> = []
+    for i in 0..list.len() {
+        let f = Field { name: list[i].name.clone(), ..list[i] }
+        let number = is_number(f.kind)
+        let hidden: str = ""
+        let label = bcloud.names.is_label(f.name)
+        if plan.kind is .Rows {
+            if bcloud.names.is_sensitive(f.name, s.extra) { hidden = "sensitive name" }
+            else if f.table == 0 {
+                if !number || plan.safe_numbers.len() != list.len() || !plan.safe_numbers[i] { hidden = "computed, origin unknown" }
+            } else {
+                learn(fd, mut s, f.table, 0)?
+                label = label || is_label_origin(s, f.table, f.attnum.to_i64())
+                if is_secret_origin(s, f.table, f.attnum.to_i64()) { hidden = "sensitive origin" }
+                else if composite(fd, mut s, f.kind)? { hidden = "holds rows" }
+                else if f.kind == BYTEA { hidden = "binary" }
+            }
+        }
+        out.push(OutColumn { name: f.name.clone(), hidden, number, label })
+    }
+    out
+}
+
+// ---- Values
+
+/// Redacts by key at every depth of a JSON value.
+priv fn scrub(v: std.json.Value, extra: Vec<str>) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                vs.push(if bcloud.names.is_sensitive(key, extra) { std.json.Value.Str { value: MARK } } else { scrub(values[i], extra) })
+                ks.push(cell_text(key))
+            }
+            // `{"name": "DB_PASSWORD", "value": "..."}`
+            let label = false
+            for i in 0..ks.len() { if bcloud.names.is_label(ks[i]) && vs[i].as_str() is .Some(t) && bcloud.names.is_secret_label(t) { label = true } }
+            if label { for i in 0..ks.len() { if !bcloud.names.is_label(ks[i]) { vs[i] = std.json.Value.Str { value: MARK } } } }
+            std.json.Value.Object { keys: ks.items, values: vs.items }
+        }
+        .List { .. } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(scrub(x, extra)) } }
+            std.json.Value.List { items: out.items }
+        }
+        .Str { value } => std.json.Value.Str { value: cell_text(value) },
+        _ => v.clone(),
+    }
+}
+
+priv fn cell_text(s: str) -> str { bcloud.clean.mask_random(bcloud.clean.text(s), false) }
+
+priv fn show_cell(raw: str, kind: u32, extra: Vec<str>) -> str {
+    let t = raw.trim()
+    let out: str = ""
+    if is_number(kind) || kind == UUID { out = raw.clone() }
+    else if kind == JSON || kind == JSONB || t.starts_with("{") || t.starts_with("[") {
+        match try std.json.Value.parse(raw) {
+            .Ok(v) => { out = scrub(v, extra).encode() }
+            .Err(_) => { out = if kind == JSON || kind == JSONB { MARK.clone() } else { cell_text(raw) } }
+        }
+    } else { out = cell_text(raw) }
+    if out.len() > MAX_CELL { "${out[0..out.floor_char_boundary(MAX_CELL)]}...[cut]" } else { out }
+}
+
+/// `EXPLAIN` prints the constants of the statement and of the views in it. They go, over line ends too.
+priv fn mask_literals(rows: Vec<Vec<Option<str>>>) -> Vec<Vec<Option<str>>> {
+    let quote: u8 = 0
+    let out: Vec<Vec<Option<str>>> = []
+    for row in rows {
+        let line = text_at(row, 0)
+        let kept = std.bytes.Bytes.new()
+        for i in 0..line.len() {
+            let b = line.byte(i)
+            if quote == 0 {
+                kept.push_byte(b)
+                if b == '\'' || b == '"' { quote = b }
+            } else {
+                if quote == '"' { kept.push_byte(b) } else if b == quote { kept.push_str("...'") }
+                if b == quote { quote = 0 }
+            }
+        }
+        out.push([.Some(cell_text(std.text.from_utf8_lossy(kept.view_of())))])
+    }
+    out
+}
+
+priv fn present(plan: bcloud.sql.Plan, extra: Vec<str>, move columns: Vec<OutColumn>, list: Vec<Field>, move reply: Reply) -> Answer fails { PgError } {
+    if plan.kind is .Explain { return Answer { columns, rows: mask_literals(reply.rows), more: reply.more } }
+    let rows: Vec<Vec<Option<str>>> = []
+    for row in reply.rows {
+        if row.len() != columns.len() { fail broken("the server sent a row with a wrong number of values") }
+        // `settings(key, value)`: the row says by itself that it holds a secret.
+        let named = false
+        for i in 0..row.len() { if columns[i].label && bcloud.names.is_secret_label(text_at(row, i)) { named = true } }
+        let shown: Vec<Option<str>> = []
+        for i in 0..row.len() {
+            if columns[i].hidden != "" { shown.push(.Some(MARK)) }
+            else if row[i] is .Some(raw) {
+                if named && !columns[i].label { shown.push(.Some(MARK)) }
+                else { shown.push(.Some(show_cell(raw, list[i].kind, extra))) }
+            } else { shown.push(.None) }
+        }
+        rows.push(shown)
+    }
+    Answer { columns, rows, more: reply.more }
+}
+
+// ---- Sessions
+
+priv fn open(fd: std.os.Fd, mut s: Session, dsn: Dsn) needs { std.sys.Net, std.sys.Random } fails { PgError } {
+    login(fd, mut s.inbox, dsn)?
+    let _ = ask(fd, mut s, SETUP)?
+    let state = ask(fd, mut s, "SHOW transaction_read_only")?
+    if state.len() != 1 || text_at(state[0], 0) != "on" { fail PgError { code: "not_read_only", why: "the server did not make the session read only" } }
+    let _ = ask(fd, mut s, BEGIN)?
+}
+
+priv fn run_plan(fd: std.os.Fd, mut s: Session, plan: bcloud.sql.Plan, max_rows: u64) -> Answer needs { std.sys.Net } fails { PgError } {
+    check_tables(fd, mut s, plan)?
+    // From here on the tables are locked against changes of their columns until the end of the transaction.
+    let list = describe(fd, mut s, plan.sql)?
+    if list.len() == 0 { fail broken("the server did not describe the answer") }
+    let columns = judge(fd, mut s, plan, list)?
+    // `judge` may have used the unnamed statement for a view.
+    let again = describe(fd, mut s, plan.sql)?
+    if again.len() != list.len() { fail broken("the answer changed its columns") }
+    for i in 0..list.len() { if again[i].table != list[i].table || again[i].attnum != list[i].attnum || again[i].kind != list[i].kind { fail broken("the answer changed its columns") } }
+    send(fd, 'B', b"\0\0\0\0\0\0\0\0")?
+    let run = std.bytes.Bytes.new()
+    run.push_byte(0)
+    run.push_u32_be(max_rows.to_u32())
+    send(fd, 'E', run.view_of())?
+    send(fd, 'S', b"")?
+    let reply = collect(fd, mut s)?
+    present(plan, s.extra, move columns, list, move reply)?
+}
+
+priv fn address(dsn: Dsn) -> std.sys.SocketAddr needs { std.sys.Dns } fails { PgError } {
+    if bcloud.names.lower(dsn.host) == "localhost" { return std.sys.SocketAddr.localhost(dsn.port) }
+    match try std.sys.SocketAddr.parse_ip(dsn.host, dsn.port) { .Ok(a) => { return a }, .Err(_) => () }
+    let found = std.sys.Dns.resolve(dsn.host) catch { _ => fail PgError { code: "connection", why: "the database host has no address" } }
+    if found.len() == 0 { fail PgError { code: "connection", why: "the database host has no address" } }
+    std.sys.SocketAddr.parse_ip(found[0], dsn.port) catch { std.Malformed { .. } => fail PgError { code: "connection", why: "the database host has no address" } }
+}
+
+priv fn connect(dsn: Dsn) -> std.os.Fd needs { std.sys.Dns, std.sys.Net } fails { PgError } {
+    let to = address(dsn)?
+    std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch { std.sys.IoError { .. } => fail PgError { code: "connection", why: "no database answers there" } }
+}
+
+priv fn session(cfg: bcloud.config.Config) -> Session { Session { inbox: new_inbox(), relations: [], extra: cfg.sensitive_columns.clone() } }
+
+priv fn query_now(dsn: Dsn, cfg: bcloud.config.Config, plan: bcloud.sql.Plan, max_rows: u64) -> Answer needs { std.sys.Dns, std.sys.Net, std.sys.Random } fails { PgError } {
+    let fd = connect(dsn)?
+    defer std.sys.Net.close_quiet(move fd)
+    let s = session(cfg)
+    open(fd, mut s, dsn)?
+    let out = run_plan(fd, mut s, plan, max_rows)?
+    send(fd, 'X', b"")?
+    out
+}
+
+/// Runs one reading statement against the database behind `url`.
+pub fn query(url: str, cfg: bcloud.config.Config, sql: str, max_rows: u64) -> Answer needs { std.sys.Dns, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { PgError } {
+    let plan = bcloud.sql.plan(sql, cfg.sensitive_columns) catch { e => fail PgError { code: "sql_refused", why: e.message() } }
+    let dsn = parse_dsn(url)?
+    check_host(dsn, cfg.allowed_db_hosts)?
+    let rows = std.num.clamp(max_rows, 1, cfg.max_rows)
+    try { with_timeout(std.time.seconds(LIMIT_SECONDS)) { query_now(dsn, cfg, plan, rows)? } } catch {
+        std.tasks.Timeout { .. } => fail PgError { code: "timeout", why: "the database did not answer in time" },
+        _ => ?,
+    }
+}
+
+pub struct SchemaColumn { pub table: str, pub kind: str, pub name: str, pub data_type: str, pub required: bool, pub sensitive: bool }
+
+const SCHEMA: str = "SELECT n.nspname, c.relname, c.relkind, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'"
+
+priv fn schema_now(dsn: Dsn, cfg: bcloud.config.Config, table: str) -> Vec<SchemaColumn> needs { std.sys.Dns, std.sys.Net, std.sys.Random } fails { PgError } {
+    let fd = connect(dsn)?
+    defer std.sys.Net.close_quiet(move fd)
+    let s = session(cfg)
+    open(fd, mut s, dsn)?
+    let only = if table.len() > 0 { " AND c.relname = '$table'" } else { "" }
+    let out: Vec<SchemaColumn> = []
+    for row in ask(fd, mut s, "$SCHEMA$only ORDER BY 1, 2, a.attnum LIMIT 5000 /*bcloud:schema*/")? {
+        let name = text_at(row, 3)
+        let kind = match text_at(row, 2) { "v" => "view", "m" => "materialized view", "f" => "foreign table", _ => "table" }
+        out.push(SchemaColumn {
+            table: "${text_at(row, 0)}.${text_at(row, 1)}", kind, name: name.clone(), data_type: text_at(row, 4), required: text_at(row, 5) == "t",
+            sensitive: bcloud.names.is_sensitive(name, cfg.sensitive_columns) || bcloud.names.is_vault_cell(text_at(row, 1), name, cfg.sensitive_columns),
+        })
+    }
+    send(fd, 'X', b"")?
+    out
+}
+
+/// Names and types of tables and columns. Defaults and comments stay out, because people write values into them.
+pub fn schema(url: str, cfg: bcloud.config.Config, table: str) -> Vec<SchemaColumn> needs { std.sys.Dns, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { PgError } {
+    if table.len() > 63 { fail PgError { code: "bad_argument", why: "the table name is too long" } }
+    for i in 0..table.len() { if !std.text.is_ascii_alnum(table.byte(i)) && table.byte(i) != '_' { fail PgError { code: "bad_argument", why: "the table name has a character other than letters, digits and _" } } }
+    let dsn = parse_dsn(url)?
+    check_host(dsn, cfg.allowed_db_hosts)?
+    try { with_timeout(std.time.seconds(LIMIT_SECONDS)) { schema_now(dsn, cfg, table)? } } catch {
+        std.tasks.Timeout { .. } => fail PgError { code: "timeout", why: "the database did not answer in time" },
+        _ => ?,
+    }
+}

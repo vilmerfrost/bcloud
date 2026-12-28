@@ -1,0 +1,65 @@
+namespace bcloud.bicep
+
+const SAMPLE: str = r#"
+// adminPassword: 'in-a-comment'
+@secure()
+param adminPassword string = 'hunter22aa'
+param dbPassword string
+@secure()
+param okPassword string
+param location string = 'westeurope'
+param secretName string = 'my-secret'
+var conn = 'Server=x;Password=hunter22bb;'
+resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'st1'
+  properties: {
+    allowBlobPublicAccess: true
+    minimumTlsVersion: 'TLS1_0'
+    publicNetworkAccess: 'Enabled'
+  }
+}
+resource site 'Microsoft.Web/sites@2023-01-01' = {
+  name: 'web'
+  properties: {
+    httpsOnly: false
+    siteConfig: {
+      minTlsVersion: '1.2'
+      appSettings: [
+        { name: 'DB_PASSWORD', value: 'hunter22cc' }
+        {
+          name: 'COLOR'
+          value: 'blue'
+        }
+        { name: 'REF', value: kv.getSecret('x') }
+      ]
+    }
+  }
+}
+resource old 'Microsoft.KeyVault/vaults@2023-01-01' existing = {
+  name: 'kv'
+}
+resource rule 'Microsoft.Network/networkSecurityGroups/securityRules@2023-01-01' = {
+  properties: { sourceAddressPrefix: '*', description: '''
+adminPassword: 'x'
+''' }
+}
+output key string = st.listKeys().keys[0].value
+output siteName string = site.name
+"#
+
+test "bicep: findings and inventory" {
+    let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
+    scan_text("main.bicep", SAMPLE, mut r)
+    let got = std.text.join(["${f.rule}@${f.line}:${f.name}" for f in r.findings], " ")
+    std.test.assert_eq("findings", got, "hardcoded-secret@4:adminPassword param-not-secure@5:dbPassword hardcoded-secret@10:conn public-blob-access@14:allowBlobPublicAccess old-tls@15:minimumTlsVersion public-network-access@16:publicNetworkAccess https-not-stated@11:st https-not-enforced@22:httpsOnly hardcoded-secret@26:value open-to-internet@40:sourceAddressPrefix hardcoded-secret@40:description secret-in-output@44:key")
+    assert r.resources.len() == 4 && r.resources[2].existing && r.resources[0].kind == "Microsoft.Storage/storageAccounts"
+    assert !got.contains("hunter22")
+}
+
+test "bicep: any cut of a file ends" {
+    for n in 0..SAMPLE.len() {
+        let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
+        scan_text("x", SAMPLE[0..n].clone(), mut r)
+        assert r.resources.len() <= 4
+    }
+}

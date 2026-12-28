@@ -1,0 +1,20 @@
+namespace bcloud.names
+
+test "names: secrets by word" {
+    for x in ["password", "password_hash", "secret", "token", "api_key", "apiKey", "private_key", "credential", "hash", "salt", "cookie",
+        "session_key", "PGPASSWORD", "dbPassword2", "userpasswd", "refresh_token", "client_secret", "secret_id", "session_id", "pwhash",
+        "Password Hash", "pass_word", "otp_code", "csrftoken", "AccountKey", "pin"] {
+        std.test.assert_eq(x, is_sensitive(x, []), true)
+    }
+}
+
+test "names: harmless names stay" {
+    for x in ["comment", "comments", "author_id", "author", "id", "name", "email", "created_at", "token_count", "password_changed_at",
+        "public_key", "primary_key", "keyboard", "tokenizer_name_x", "secretary", "shipping", "passenger", "compass", "hashtag", "pinned", "assault", "monkey",
+        "status", "commented_at", "authority"] {
+        std.test.assert_eq(x, is_sensitive(x, []), x == "")
+    }
+    assert is_sensitive("Badge", ["badge"])
+    assert is_vault_cell("api_tokens", "value", []) && !is_vault_cell("orders", "value", [])
+    assert is_secret_label("db_password") && !is_secret_label("Reset password")
+}

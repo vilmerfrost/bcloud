@@ -1,0 +1,53 @@
+# AGENTS.md: `bcloud`
+
+## Rule #1: run `blood guide` first
+
+Before you write or edit Blood code, run `blood guide`, `blood guide std`, `blood guide packages` and `blood guide list`, and
+`blood show <symbol>` for every signature you use. Never guess Rust, Zig or Go syntax.
+
+## Laws
+
+- **0% Python.** Blood only, tests and scripts included.
+- `provide { std.sys.Host }` stands in `src/main.blood` and in `test` blocks only.
+- Functions stay at 450 lines or less. No test fails because of a time under 5000 ms.
+- `package.blood` grants no `.Process`. Do not add it.
+- No real secrets, personal paths, private hosts, private repository or client names, in tests and docs too. Hosts and other
+  targets belong in `bcloud.toml`, not in the code. Addresses in tests come from the ranges for documentation.
+
+## Where things are
+
+| File | Does |
+|---|---|
+| `src/sql_lex.blood`, `src/sql_guard.blood` | tokens, the grammar that may run, the rules for sensitive columns |
+| `src/names.blood` | which names are secret |
+| `src/pg_dsn.blood`, `src/pg_wire.blood`, `src/pg_client.blood` | URL and host, frames and login, origins and redaction |
+| `src/env_audit.blood`, `src/docker.blood`, `src/bicep.blood` | the other inspectors |
+| `src/clean.blood`, `src/config.blood` | the last step before output, `bcloud.toml` |
+| `src/app.blood`, `src/cli.blood`, `src/mcp.blood`, `src/main.blood` | commands, command line, MCP, the program |
+| `src/mock.blood`, `src/torture.blood` | servers that send secrets, and the 11 checks |
+
+## Rules for changes
+
+- **Allow, never block.** A new function, operator, type, setting or field gets on a list after somebody thought about it.
+- **Fail closed.** What has no known origin is redacted, what cannot be read is refused.
+- **No text from outside in an error:** not from the server, the URL, the file or the statement.
+- A new output gets a planted secret in `src/torture.blood`. Then break the new defence on purpose and see the check fail.
+- The user guide is [README.md](README.md). Change it in the same commit.
+
+## `bsafe`
+
+`vendor/bsafe` is commit `11e596542a69d7ccf02c44d520e731ffb81713bf` of `bsafe`, unchanged. A Git dependency would need the
+path of a local clone in `package.lock`, and that is a personal path. Never edit the copy. This has to print the tree of that
+commit, `df9e849d0920166b954d022914dea54916c26614`:
+
+```sh
+git rev-parse HEAD:vendor/bsafe
+```
+
+## Before you commit
+
+```sh
+blood check && blood lint && blood test
+blood build --release -o ./bcloud && ./bcloud torture-check --all   # 11/11, 0 bytes leaked
+bsynth scan --repo . --json
+```

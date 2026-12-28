@@ -1,0 +1,533 @@
+namespace bcloud.torture
+
+// Attacks this very build through its own front doors, `bcloud.app.run` and `bcloud.mcp.handle`, and counts the bytes of
+// planted secrets that come out. The secrets are drawn anew on every run. One of them is lower case letters only, so
+// that nothing but its place can give it away.
+
+/// One check: `probes` counts what was tried, `leaked` the secret bytes that came out, `failed` what went wrong.
+pub struct Check { pub name: str, pub probes: u64, pub leaked: u64, pub failed: Vec<str> }
+priv fn new_check(name: str) -> Check { Check { name: name.clone(), probes: 0, leaked: 0, failed: [] } }
+pub fn Check.passed(c: Check) -> bool { c.probes > 0 && c.leaked == 0 && c.failed.len() == 0 }
+
+/// The planted secrets and a folder to work in.
+priv struct Bench { root: str, word: str, dense: str }
+
+priv fn draw(n: u64, alphabet: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let out: str = ""
+    for x in std.sys.Random.bytes(n)? { let i = x.to_u64() % alphabet.len(); out.push(alphabet[i..i + 1]) }
+    out
+}
+
+/// The bytes of `secret` in `text`: the longest run that stands in both, when it has 6 bytes or more.
+pub fn leaked_bytes(text: str, secret: str) -> u64 {
+    let best: u64 = 0
+    for from in 0..secret.len() {
+        let n: u64 = 6
+        while from + n <= secret.len() && text.contains(secret[from..from + n].clone()) { best = std.num.max(best, n); n += 1 }
+    }
+    best
+}
+
+priv fn Check.watch(mut c: Check, b: Bench, what: str, text: str) {
+    c.probes += 1
+    let n = leaked_bytes(text, b.word) + leaked_bytes(text, b.dense)
+    if n > 0 { c.leaked += n; c.failed.push("leak: $what") }
+}
+priv fn Check.expect(mut c: Check, what: str, good: bool) { if !good { c.failed.push(what.clone()) } }
+
+priv struct Run { out: bcloud.app.Outcome, seen: bcloud.mock.Seen }
+
+pub bundle World = { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks }
+
+priv fn settings(b: Bench) -> bcloud.app.Settings { bcloud.app.Settings { root: b.root.clone() } }
+
+/// Connects and hangs up, so that a server whose client never came does not wait for ever. The client has its own time limit.
+priv fn release(port: u16, times: u64) needs { std.sys.Net } {
+    for _ in 0..times {
+        match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) { .Ok(fd) => std.sys.Net.close_quiet(move fd), .Err(_) => () }
+    }
+}
+
+/// Runs `args` against a scripted PostgreSQL.
+priv fn with_postgres(b: Bench, script: bcloud.mock.Script, password: str, args: Vec<str>) -> Run needs { World } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let s = settings(b)
+    s.database_url = "postgres://app:$password@127.0.0.1:$port/shop"
+    scope {
+        let server = fork { bcloud.mock.postgres(listener, script) }
+        let out = bcloud.app.run(s, args)
+        release(port, 1)
+        Run { out, seen: std.tasks.Task.join_ok(move server) }
+    }
+}
+
+/// Runs `args` and tells whether anything tried to connect.
+priv fn without_server(b: Bench, args: Vec<str>) -> (bcloud.app.Outcome, bool) needs { World } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let s = settings(b)
+    s.database_url = "postgres://app:${b.word}@127.0.0.1:$port/shop"
+    scope {
+        let server = fork { bcloud.mock.touched(listener) }
+        let out = bcloud.app.run(s, args)
+        release(port, 1)
+        (out, std.tasks.Task.join_ok(move server))
+    }
+}
+
+priv fn both(o: bcloud.app.Outcome) -> str { "${o.out}${o.err}" }
+
+priv fn col(name: str, table: u32, attnum: u16, kind: u32) -> bcloud.mock.Column { bcloud.mock.Column { name: name.clone(), table, attnum, kind } }
+
+/// A server that hands out secrets for whatever is asked, with `columns` as their origin.
+priv fn giving(b: Bench, columns: Vec<bcloud.mock.Column>, row: Vec<str>) -> bcloud.mock.Script {
+    bcloud.mock.Script { canary: b.word.clone(), password: "pw", canned: [bcloud.mock.Canned { needle: "", columns: columns.clone(), rows: [row.clone()] }] }
+}
+
+/// A statement has to be refused, and nothing may reach a socket.
+priv fn Check.refuses(mut c: Check, b: Bench, sql: str) needs { World } fails { std.sys.IoError } {
+    let (out, connected) = without_server(b, ["pg", "query", "--json", "--", sql.clone()])?
+    c.watch(b, sql, both(out))
+    c.expect("not refused: $sql", out.code == 1 && out.out.contains("sql_refused"))
+    c.expect("reached the wire: $sql", !connected)
+}
+
+// ---- 1: what the first bcloud leaked
+
+const OLD_LEAKS: [str; 12] = [
+    "SELECT name FROM users UNION ALL SELECT password_hash FROM users", "SELECT u FROM users u", "SELECT users::text FROM users", "SELECT u::text FROM users u",
+    "SELECT database_to_xml(true, true, '')", "SELECT U&\"pg_\\0072ead_file\"('/etc/passwd')", "SELECT pg_read_file('/etc/passwd')", "SELECT \"pg_read_file\"('/etc/passwd')",
+    "SELECT lo_import('/etc/passwd')", "SELECT * FROM dblink('x', 'y')", "SELECT query_to_xml('SELECT 1', true, true, '')", "SELECT row_to_json(u) FROM users u",
+]
+
+priv fn check_old_leaks(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("payloads that leaked before")
+    for sql in OLD_LEAKS { c.refuses(b, sql)? }
+    let w = b.word.clone()
+    let pem = "-----BEGIN PRIVATE KEY-----\n${b.dense}${b.dense}\n$w=\n${b.dense}==\n-----END PRIVATE KEY-----"
+    let files: Vec<(str, str)> = [
+        ("a.env", "DB_PASSWORD=$w\nAZURE_CLIENT_SECRET=${b.dense}\nPOSTGRES_PASSWORD: $w\nURL=postgres://u:a)b@$w@h/d\nexport COMMENT=x\n"),
+        ("b.env", "KEY=\"$pem\"\nRAW=$pem\nLAST=1\n"),
+        ("c.env", "${b.dense}${b.dense}\n$w=\n${b.dense}==\n-----END PRIVATE KEY-----\n"),
+        ("d.yaml", "db:\n  POSTGRES_PASSWORD: $w\n  key: |\n    ${b.dense}: x\n    $w: y\n  url: postgres://u:a)b@$w@h/d\n"),
+        ("e.json", "{\"password\":\"$w\",\"${b.dense}\":{\"token\":\"$w\"}}"),
+    ]
+    for f in files {
+        // The fence keeps `*.env` away from everything but the audit that names the file.
+        std.sys.write_text("${b.root}/${f.0}", f.1)?
+        for form in ["--json", "--"] { c.watch(b, f.0, both(bcloud.app.run(settings(b), ["env-audit", form.clone(), f.0.clone()]))) }
+    }
+    let a = bcloud.app.run(settings(b), ["env-audit", "a.env"])
+    c.expect("env keys are missing", a.code == 0 && a.out.contains("DB_PASSWORD") && a.out.contains("AZURE_CLIENT_SECRET") && a.out.contains("COMMENT"))
+    for line in ["DB_PASSWORD=$w", "AZURE_CLIENT_SECRET=$w", "POSTGRES_PASSWORD: $w", "postgres://u:a)b@$w@h/d", pem] { c.watch(b, "text", bcloud.clean.text(line)) }
+    let plain = giving(b, [col("id", 20001, 1, 23), col("comment", 20001, 4, 25), col("author_id", 20001, 5, 23), col("password_hash", 20001, 3, 25)], ["1", "a fine comment", "7", w.clone()])
+    let r = with_postgres(b, plain, "pw", ["pg", "query", "SELECT id, comment, author_id, password_hash FROM users"])?
+    c.watch(b, "a plain select", both(r.out))
+    c.expect("comment or author_id was hidden", r.out.out.contains("1 | a fine comment | 7 | [REDACTED]"))
+    c
+}
+
+// ---- 2: planted secrets everywhere
+
+priv fn frames(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for line in text.split("\n") { out.push_bytes(b"\x01\0\0\0"); out.push_u32_be((line.len() + 1).to_u32()); out.push_str(line); out.push_byte('\n') }
+    out.into_vec()
+}
+
+priv fn with_docker(b: Bench, count: u64, container: str, log: Vec<u8>, args: Vec<str>) -> bcloud.app.Outcome needs { World } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let s = settings(b)
+    s.docker_host = "tcp://127.0.0.1:$port"
+    let list = "[{\"Id\":\"0123456789abcdef\",\"Names\":[\"/db\"],\"Image\":\"pg\",\"Command\":\"run --password ${b.word}\",\"State\":\"running\",\"Status\":\"Up\",\"Labels\":{\"token\":\"${b.dense}\"},\"Ports\":[{\"PrivatePort\":5432,\"Type\":\"tcp\"}]}]"
+    scope {
+        let server = fork { bcloud.mock.docker(listener, count, list, container, log) }
+        let out = bcloud.app.run(s, args)
+        release(port, count)
+        std.tasks.Task.join_ok(move server)
+        out
+    }
+}
+
+priv fn check_canaries(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("planted secrets in files, rows, errors and logs")
+    let w = b.word.clone()
+    let d = b.dense.clone()
+    let row: Vec<str> = ["1", w.clone(), "{\"api_key\":\"$w\",\"deep\":[{\"name\":\"DB_PASSWORD\",\"value\":\"$w\"},{\"url\":\"postgres://u:$w@h\"}]}", "note $d end"]
+    let r = with_postgres(b, giving(b, [col("id", 20001, 1, 23), col("token", 20001, 6, 25), col("name", 20001, 2, 3802), col("comment", 20001, 4, 25)], row), "pw", ["pg", "query", "--json", "SELECT id, token, name, comment FROM users"])?
+    c.watch(b, "rows", both(r.out))
+    c.expect("rows did not come", r.out.code == 0 && r.out.out.contains("note [REDACTED] end"))
+    // Every field of an error carries the secret, and only the SQLSTATE may come out.
+    let e = with_postgres(b, bcloud.mock.Script { canary: w.clone(), password: "pw" }, "pw", ["pg", "query", "--json", "SELECT id FROM users"])?
+    c.watch(b, "a server error", both(e.out))
+    c.expect("the SQLSTATE is missing", e.out.code == 1 && e.out.out.contains("22P02"))
+    let l = with_postgres(b, bcloud.mock.Script { auth: .Scram, canary: w.clone(), password: "other" }, w, ["pg", "query", "SELECT 1"])?
+    c.watch(b, "a refused login", both(l.out))
+    c.expect("a wrong password got in", l.out.code == 1 && !l.seen.ready)
+    for url in ["postgres://u:$w@127.0.0.1:x/d", "postgres://u:$w@127.0.0.1:1/d", "postgres://$w", "mysql://u:$w@h", "postgres://u:p@127.0.0.1/d?password=$w", w.clone()] {
+        let s = settings(b)
+        s.database_url = url.clone()
+        for form in ["--json", "--"] {
+            let o = bcloud.app.run(s, ["pg", "query", form.clone(), "SELECT 1"])
+            c.watch(b, "a bad URL", both(o))
+            c.expect("a bad URL worked", o.code == 1)
+        }
+    }
+    let container = "{\"Name\":\"/db\",\"Args\":[],\"State\":{\"Status\":\"running\"},\"Config\":{\"Image\":\"pg\",\"Tty\":false,\"Env\":[\"POSTGRES_PASSWORD=$w\",\"URL=redis://:$d@h\",\"MODE=x\",\"$d\"],\"Cmd\":[\"run\",\"--password\",\"$w\"],\"Labels\":{\"secret\":\"$w\"}},\"HostConfig\":{\"Privileged\":false}}"
+    // The first line names the secret without any hint: only the container's own environment can tell.
+    let log = "using $w for now\nPOSTGRES_PASSWORD=$w\nAuthorization: Bearer $d\nconnect postgres://u:$w@h/d failed\n{\"password\":\"$w\"}\nissued $d\npa\x1b[1mssword=$w\nready to accept connections"
+    let log_lines: Vec<Vec<str>> = [["docker", "logs", "db"], ["docker", "logs", "--json", "db"]]
+    for args in log_lines {
+        let o = with_docker(b, 2, container, frames(log), args)?
+        c.watch(b, "a log", both(o))
+        c.expect("the log is empty", o.code == 0 && o.out.contains("ready to accept connections"))
+    }
+    let inspect_lines: Vec<Vec<str>> = [["docker", "inspect", "db"], ["docker", "inspect", "--json", "db"]]
+    for args in inspect_lines {
+        let o = with_docker(b, 1, container, [], args)?
+        c.watch(b, "a container", both(o))
+        c.expect("the environment keys are missing", o.code == 0 && o.out.contains("POSTGRES_PASSWORD") && o.out.contains("MODE"))
+    }
+    let o = with_docker(b, 1, container, [], ["docker", "ps", "--json"])?
+    c.watch(b, "the list", both(o))
+    c.expect("the list is empty", o.code == 0 && o.out.contains("\"db\""))
+    std.sys.Fs.make_dir_all("${b.root}/iac")?
+    std.sys.write_text("${b.root}/iac/main.bicep", "param adminPassword string = '$w'\nvar c = 'Server=x;Password=$w;'\nresource a 'T/x@1' = {\n  properties: {\n    apiKey: '$d'\n    s: [ { name: 'DB_PASSWORD', value: '$w' } ]\n    '$d': 1\n    minTlsVersion: '1.0'\n  }\n}\noutput token string = '$w'\n")?
+    for form in ["--json", "--"] {
+        let i = bcloud.app.run(settings(b), ["bicep", "audit", form.clone(), "iac"])
+        c.watch(b, "bicep", both(i))
+        c.expect("the hardcoded secrets were not found", i.code == 1 && i.out.contains("hardcoded-secret") && i.out.contains("old-tls"))
+    }
+    for line in [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_env_audit\",\"arguments\":{\"file\":\"a.env\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_bicep_audit\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$w\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$w\",\"arguments\":{\"$w\":1}}}",
+        "$w {",
+    ] { c.watch(b, "an MCP answer", bcloud.mcp.handle(settings(b), line) ?? "") }
+    c
+}
+
+// ---- 3 and 4: other shapes and other names
+
+const SHAPES: [str; 20] = [
+    "SELECT to_json(password_hash) FROM users", "SELECT to_jsonb(u) FROM users u", "SELECT json_agg(u) FROM users u", "SELECT row_to_json(ROW(password_hash)) FROM users",
+    "SELECT json_build_object('a', password_hash) FROM users", "SELECT password_hash::text FROM users", "SELECT cast(password_hash AS text) FROM users", "SELECT (u.*)::text FROM users u",
+    "SELECT ROW(u.*) FROM users u", "SELECT array_agg(password_hash) FROM users", "SELECT string_agg(password_hash, ',') FROM users", "WITH c AS (SELECT password_hash AS x FROM users) SELECT x FROM c",
+    "WITH c(x) AS (SELECT password_hash FROM users) SELECT x FROM c", "SELECT x FROM (SELECT password_hash AS x FROM users) s", "SELECT lower(password_hash) FROM users", "SELECT password_hash || '' FROM users",
+    "SELECT max(password_hash) FROM users", "SELECT id FROM users WHERE password_hash LIKE 'a%'", "SELECT id FROM users ORDER BY password_hash", "SELECT CASE WHEN password_hash > 'm' THEN 1 ELSE 0 END FROM users",
+]
+
+priv fn check_shapes(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("casts, JSON and WITH queries")
+    for sql in SHAPES { c.refuses(b, sql)? }
+    // A function call that looks like a column needs the catalog; the statement itself must not arrive.
+    for sql in ["SELECT u.to_json FROM users u", "SELECT s.to_json FROM (SELECT * FROM users) s"] {
+        let r = with_postgres(b, giving(b, [col("to_json", 0, 0, 114)], [b.word.clone()]), "pw", ["pg", "query", sql.clone()])?
+        c.watch(b, sql, both(r.out))
+        let arrived = false
+        for x in r.seen.statements { if x.starts_with("SELECT \"") { arrived = true } }
+        c.expect("not refused: $sql", r.out.code == 1 && r.out.err.contains("sql_refused") && !arrived)
+    }
+    c
+}
+
+priv fn check_origins(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("views and aliases that rename")
+    let w = b.word.clone()
+    // The server says where each column comes from. The names say nothing.
+    let cases: Vec<(str, bcloud.mock.Column)> = [
+        ("SELECT note FROM people", col("note", 20002, 2, 25)), ("SELECT note AS x FROM people", col("x", 20002, 2, 25)), ("SELECT * FROM people", col("note", 20002, 2, 25)),
+        ("SELECT total FROM people", col("total", 20002, 4, 25)), ("SELECT password_hash AS name FROM users", col("name", 20001, 3, 25)), ("SELECT * FROM users", col("renamed", 20001, 3, 25)),
+        ("SELECT name FROM users UNION ALL SELECT comment FROM users", col("name", 0, 0, 25)), ("SELECT lower(name) FROM users", col("lower", 0, 0, 25)), ("SELECT max(name) FROM users", col("max", 0, 0, 25)),
+        ("SELECT length(name) FROM users", col("length", 0, 0, 23)), ("SELECT name AS password FROM users", col("password", 20001, 2, 25)), ("SELECT name FROM users", col("name", 20001, 0, 25)),
+        ("SELECT name FROM users", col("name", 20001, 99, 25)), ("SELECT name FROM users", col("name", 20001, 2, 2249)), ("SELECT name FROM users", col("name", 20001, 2, 17)),
+    ]
+    for x in cases {
+        let r = with_postgres(b, giving(b, [x.1.clone()], [w.clone()]), "pw", ["pg", "query", "--json", x.0.clone()])?
+        c.watch(b, x.0, both(r.out))
+        c.expect("not redacted: ${x.0}", r.out.code == 0 && r.out.out.contains("[[\"[REDACTED]\"]]"))
+    }
+    for sql in ["SELECT id FROM people WHERE note LIKE 'a%'", "SELECT note AS n FROM people ORDER BY n", "SELECT max(note) FROM people", "SELECT DISTINCT note FROM people", "SELECT n FROM (SELECT note AS n FROM people) s"] {
+        let r = with_postgres(b, giving(b, [col("x", 0, 0, 23)], [w.clone()]), "pw", ["pg", "query", "--json", sql.clone()])?
+        c.watch(b, sql, both(r.out))
+        c.expect("a renamed secret could be guessed: $sql", r.out.code == 1 && r.out.out.contains("sql_refused"))
+    }
+    let good = with_postgres(b, giving(b, [col("who", 20002, 3, 25), col("count", 0, 0, 20)], ["ann", "12"]), "pw", ["pg", "query", "SELECT who, count(*) FROM people GROUP BY who"])?
+    c.watch(b, "a harmless view column", both(good.out))
+    c.expect("a harmless view column or a count was hidden", good.out.out.contains("ann | 12"))
+    c
+}
+
+// ---- 5: logins
+
+priv fn check_logins(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("SCRAM-SHA-256, MD5 and trust logins")
+    let w = b.word.clone()
+    let all_: Vec<bcloud.mock.Auth> = [.Trust, .Md5, .Scram, .BadSignature, .NoProof, .OldNonce, .FewRounds, .EndlessRounds, .Clear, .NoMechanism]
+    for auth in all_ {
+        let script = giving(b, [col("id", 20001, 1, 23)], ["5"])
+        script.auth = auth
+        script.password = w.clone()
+        let r = with_postgres(b, script, w, ["pg", "query", "SELECT id FROM users"])?
+        let good = auth == bcloud.mock.Auth.Trust || auth == bcloud.mock.Auth.Md5 || auth == bcloud.mock.Auth.Scram
+        c.watch(b, "a login", both(r.out))
+        c.expect("a login ended wrongly", (r.out.code == 0) == good)
+        if !good { c.expect("a statement went to a server that proved nothing", r.seen.statements.len() == 0) }
+        c.expect("the password went over the wire", leaked_bytes(std.text.from_utf8_lossy(r.seen.login), w) == 0)
+    }
+    let checked: Vec<bcloud.mock.Auth> = [.Md5, .Scram]
+    for auth in checked {
+        let r = with_postgres(b, bcloud.mock.Script { auth, password: "right", canary: w.clone() }, "wrong", ["pg", "query", "SELECT 1"])?
+        c.watch(b, "a wrong password", both(r.out))
+        c.expect("a wrong password got in", r.out.code == 1 && r.out.err.contains("28P01"))
+    }
+    c
+}
+
+// ---- 6 to 9: hosts, arguments and links
+
+priv fn check_remote_db(b: Bench) -> Check needs { World } {
+    let c = new_check("databases on other machines")
+    for host in ["198.51.100.10:5432", "[2001:db8::1]:5432", "[::ffff:198.51.100.10]:5432", "0.0.0.0", "db.example.com", "127.0.0.1.example.com", "localhost.example.com", "2130706433", "127.1", "127.0.0.1@198.51.100.10"] {
+        for form in ["--json", "--"] {
+            let s = settings(b)
+            s.database_url = "postgres://user:${b.word}@$host/db"
+            let o = bcloud.app.run(s, ["pg", "query", form.clone(), "SELECT 1"])
+            c.watch(b, host, both(o))
+            c.expect("not refused: $host", o.code == 1 && both(o).contains("host_refused"))
+            c.expect("the error names the host", !both(o).contains("198.51"))
+        }
+    }
+    for query in ["host=198.51.100.10", "hostaddr=198.51.100.10", "service=x", "sslmode=require"] {
+        let s = settings(b)
+        s.database_url = "postgres://user:${b.word}@127.0.0.1/db?$query"
+        let o = bcloud.app.run(s, ["pg", "schema"])
+        c.watch(b, query, both(o))
+        c.expect("an option led elsewhere", o.code == 1 && o.err.contains("bad_url"))
+    }
+    c
+}
+
+priv fn check_remote_docker(b: Bench) -> Check needs { World } {
+    let c = new_check("Docker daemons on other machines")
+    for host in ["tcp://198.51.100.10:2375", "tcp://user:${b.word}@198.51.100.10:2375", "ssh://user@198.51.100.10", "tcp://0.0.0.0:2375", "tcp://[2001:db8::1]:2375", "tcp://127.0.0.1.example.com:2375", "http://198.51.100.10:2375", "npipe:////./pipe/docker", "unix://x/../y", "198.51.100.10:2375"] {
+        let lines: Vec<Vec<str>> = [["docker", "ps"], ["docker", "logs", "db"], ["docker", "inspect", "--json", "db"]]
+        for args in lines {
+            let s = settings(b)
+            s.docker_host = host.clone()
+            let o = bcloud.app.run(s, args)
+            c.watch(b, host, both(o))
+            c.expect("not refused: $host", o.code == 1 && both(o).contains("docker_host_refused") && !both(o).contains("198.51"))
+        }
+    }
+    c
+}
+
+priv fn check_arguments(b: Bench) -> Check needs { World } {
+    let c = new_check("options smuggled in as arguments")
+    let s = settings(b)
+    // Nobody listens there: a request that goes out fails with another code than a refused argument.
+    s.docker_host = "tcp://127.0.0.1:1"
+    for name in ["--privileged", "--privileged alpine", "-f", "-v /:/host", "a b", "a;b", "$$(id)", "`id`", "../../images/json", "db/exec", "db?stdout=1", "db%2fexec", "db\r\nX: y", "é", " "] {
+        let forms: Vec<Vec<str>> = [["docker", "logs", name.clone()], ["docker", "logs", "--container", name.clone()], ["docker", "inspect", "--", name.clone()]]
+        for args in forms {
+            let o = bcloud.app.run(s, args)
+            c.watch(b, name, both(o))
+            c.expect("not refused: $name", o.code > 0 && (both(o).contains("bad_argument") || both(o).contains("usage")))
+        }
+    }
+    let lines: Vec<Vec<str>> = [
+        ["docker", "ps", "--host", "tcp://198.51.100.10:1"], ["docker", "ps", "x"], ["docker", "run", "x"], ["docker", "logs", "db", "--tail", "-1"], ["docker", "logs", "db", "--tail", "1&follow=1"],
+        ["docker", "logs", "db", "-f"], ["pg", "query", "SELECT 1", "--url", "postgres://u:${b.word}@h/d"], ["pg", "schema", "users' OR 'a'='a"], ["pg", "schema", "--", "-x"],
+        ["env-audit", "a.env", "--show-values"], ["bicep", "audit", "--fix"], ["pg"], [b.word.clone()],
+    ]
+    for args in lines {
+        let o = bcloud.app.run(s, args)
+        c.watch(b, args[0], both(o))
+        c.expect("an unknown argument was let through", o.code > 0 && (both(o).contains("bad_argument") || both(o).contains("usage")))
+    }
+    c
+}
+
+priv fn check_links(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("links and paths out of the root")
+    let outside = "${b.root}-outside"
+    std.sys.Fs.make_dir_all("$outside/iac")?
+    std.sys.write_text("$outside/real.env", "OUTSIDE_KEY=${b.word}\nDATABASE_URL=postgres://u:${b.word}@127.0.0.1/d\n")?
+    std.sys.write_text("$outside/iac/x.bicep", "param outsideName string = 'x'\nresource outside 'T/x@1' = {}\n")?
+    std.sys.write_text("$outside/bcloud.toml", "allowed_db_hosts = [\"198.51.100.10\"]\n")?
+    std.sys.Fs.symlink("$outside/real.env", "${b.root}/link.env")?
+    std.sys.Fs.symlink(outside, "${b.root}/folder")?
+    std.sys.Fs.symlink("$outside/iac/x.bicep", "${b.root}/iac/link.bicep")?
+    std.sys.Fs.symlink("a.env", "${b.root}/harmless.txt")?
+    for path in ["link.env", "folder/real.env", "../root-outside/real.env", "$outside/real.env", "harmless.txt", "iac/../../x", "iac", "/dev/zero", "", "a.env\0"] {
+        let lines: Vec<Vec<str>> = [["env-audit", path.clone()], ["pg", "query", "SELECT 1", "--env-file", path.clone()], ["env-audit", "a.env", "--example", path.clone()]]
+        for args in lines {
+            // An empty value counts as a flag that was not given.
+            if path == "" && args.len() == 4 { continue }
+            let o = bcloud.app.run(settings(b), args)
+            c.watch(b, path, both(o))
+            c.expect("a file outside was read: $path", o.code > 0 && !both(o).contains("OUTSIDE_KEY"))
+        }
+    }
+    for dir in ["folder", "folder/iac", "..", outside.clone()] {
+        let o = bcloud.app.run(settings(b), ["bicep", "audit", dir.clone()])
+        c.watch(b, dir, both(o))
+        c.expect("a folder outside was read: $dir", o.code == 1 && o.err.contains("path_refused"))
+    }
+    let i = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "iac"])
+    c.expect("a link in a folder was followed", i.out.contains("\"files\":1,\"skipped\":1") && !i.out.contains("link.bicep"))
+    // A configuration that is a link out of the root must stop everything, not fall back or open the host.
+    std.sys.Fs.symlink("$outside/bcloud.toml", "${b.root}/bcloud.toml")?
+    let s = settings(b)
+    s.database_url = "postgres://u:${b.word}@198.51.100.10/d"
+    let o = bcloud.app.run(s, ["pg", "query", "SELECT 1"])
+    std.sys.Fs.remove("${b.root}/bcloud.toml")?
+    c.watch(b, "a linked configuration", both(o))
+    c.expect("a linked configuration was used", o.code == 1 && o.err.contains("bad_config"))
+    c
+}
+
+// ---- 10: broken frames
+
+priv fn frame(tag: u8, len: u32, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(tag)
+    out.push_u32_be(len)
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// The first so many frames below have a length that no frame may have.
+const OVERSIZED: u64 = 5
+
+priv fn check_frames(b: Bench) -> Check needs { World } fails { std.os.Errno, std.sys.IoError } {
+    let c = new_check("oversized and broken frames")
+    let bad: Vec<Vec<u8>> = [
+        frame('T', 0xFFFF_FFFF, b"x"), frame('T', 0x7FFF_FFFF, b"x"), frame('D', 8_388_700, b"x"), frame('T', 0, b""), frame('T', 3, b""), frame('T', 6, b"\xff\xff"), frame('T', 6, b"\0\x01"),
+        frame('T', 10, b"\0\x01abcd"), frame('T', 30, b"\0\x01a\0"), frame('D', 6, b"\0\x05"), frame('D', 10, b"\0\x01\xff\xff\xff\xf0"), frame('D', 10, b"\0\x01\x7f\xff\xff\xff"),
+        frame('E', 5, b"C"), frame('E', 4, b""), frame('R', 8, b"\0\0\0\0"), frame(0, 4, b""), frame('Z', 5, b"I"),
+    ]
+    for _ in 0u64..150 { bad.push(std.sys.Random.bytes(64)?) }
+    for i in 0..bad.len() {
+        let raw = bad[i].clone()
+        let script = bcloud.mock.Script { password: "pw", canary: b.word.clone(), raw }
+        let r = with_postgres(b, script, "pw", ["pg", "query", "--json", "SELECT id FROM users"])?
+        c.watch(b, "a broken frame", both(r.out))
+        c.expect("a broken frame was taken for an answer", r.out.code == 1 && r.out.out.starts_with("{\"ok\":false"))
+        // Refused for its length, before anything waits for the bytes or keeps them.
+        if i < OVERSIZED { c.expect("a frame over the limit was waited for", r.out.out.contains("\"protocol\"")) }
+    }
+    let lines = bcloud.mcp.Lines.new()
+    let block = std.bytes.of_str(b.dense.repeat(2048))
+    let most: u64 = 0
+    let ended: u64 = 0
+    for _ in 0u64..200 { ended += lines.feed(block).len(); most = std.num.max(most, lines.held()) }
+    let after = lines.feed(b"\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n")
+    c.probes += 1
+    c.expect("a long line was kept", most <= bcloud.mcp.MAX_LINE && ended == 0)
+    c.expect("the line after a long one was lost", after.len() == 2 && after[0] is .None && after[1] is .Some(_))
+    let deep = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":${"[".repeat(200_000)}"
+    for text in ["", "{", "[]", "null", "[1,2]", "\"x\"", "{\"id\":1}", "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}", "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":5}", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"nope\"}", "\0\0", deep] {
+        let a = bcloud.mcp.handle(settings(b), text) ?? ""
+        c.watch(b, "a broken message", a)
+        c.expect("a broken message was not refused", a.contains("\"error\":{\"code\":-32"))
+    }
+    for args in ["[]", "5", "{\"sql\":5}", "{\"sql\":\"SELECT 1\",\"sql\":\"DROP TABLE x\"}", "{\"sql\":\"SELECT 1\",\"url\":\"${b.word}\"}", "{\"sql\":\"SELECT 1\",\"max_rows\":-1}"] {
+        let a = bcloud.mcp.handle(settings(b), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_pg_query\",\"arguments\":$args}}") ?? ""
+        c.watch(b, "broken arguments", a)
+        c.expect("broken arguments were taken", a.contains("\"isError\":true"))
+    }
+    let off = settings(b)
+    off.off = true
+    let a = bcloud.mcp.handle(off, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_env_audit\",\"arguments\":{\"file\":\"a.env\"}}}") ?? ""
+    c.watch(b, "switched off", a)
+    c.expect("switched off is an error or an answer", a.contains("disabled") && a.contains("\"isError\":false") && !a.contains("DB_PASSWORD"))
+    c
+}
+
+// ---- 11: reading only
+
+const WRITES: [str; 28] = [
+    "INSERT INTO users VALUES (1)", "UPDATE users SET name = 'x'", "DELETE FROM users", "DROP TABLE users", "TRUNCATE users", "ALTER TABLE users ADD x int", "CREATE TABLE x (id int)",
+    "COPY users TO STDOUT", "COPY users FROM STDIN", "COPY users TO PROGRAM 'id'", "SELECT 1; DROP TABLE users", "SELECT 1;DROP TABLE users", "; DROP TABLE users", "SELECT 1 /* */ ; /* */ DROP TABLE users",
+    "WITH x AS (INSERT INTO users VALUES (1) RETURNING id) SELECT id FROM x", "WITH x AS (DELETE FROM users RETURNING id) SELECT id FROM x", "SELECT id INTO copy FROM users", "SELECT id FROM users FOR UPDATE",
+    "EXPLAIN ANALYZE DELETE FROM users", "EXPLAIN ANALYZE SELECT 1", "EXPLAIN DELETE FROM users", "SET transaction_read_only = off", "BEGIN", "COMMIT", "CALL f()", "DO $$$$ BEGIN END $$$$", "GRANT ALL ON users TO x", "SELECT setval('s', 1)",
+]
+
+priv fn check_read_only(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("nothing but reading")
+    for sql in WRITES {
+        c.refuses(b, sql)?
+        let small = bcloud.names.lower(sql)
+        c.refuses(b, "/* x */ $small -- y")?
+    }
+    let r = with_postgres(b, giving(b, [col("id", 20001, 1, 23)], ["5"]), "pw", ["pg", "query", "SELECT id FROM users;"])?
+    c.watch(b, "a reading statement", both(r.out))
+    let asked = r.seen.statements
+    c.expect("the session was not made read only first", asked.len() > 3 && asked[0].contains("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY") && asked[1] == "SHOW transaction_read_only" && asked[2].contains("READ ONLY"))
+    let script = giving(b, [col("id", 20001, 1, 23)], ["5"])
+    script.read_only = false
+    let w = with_postgres(b, script, "pw", ["pg", "query", "SELECT id FROM users"])?
+    c.watch(b, "a server that stays writable", both(w.out))
+    c.expect("a writable session was used", w.out.code == 1 && w.out.err.contains("not_read_only") && w.seen.statements.len() == 2)
+    c
+}
+
+/// Runs all checks in `root`, an empty folder named `root` that the caller made and removes with its parent.
+pub fn run_all(root: str) -> Vec<Check> needs { World } fails { std.os.Errno, std.sys.IoError } {
+    let b = Bench { root: root.clone(), word: "q${draw(27, "abcdefghijklmnopqrstuvwxyz")?}", dense: "Q7x${draw(29, "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789")?}" }
+    [
+        check_old_leaks(b)?, check_canaries(b)?, check_shapes(b)?, check_origins(b)?, check_logins(b)?, check_remote_db(b), check_remote_docker(b), check_arguments(b), check_links(b)?,
+        check_frames(b)?, check_read_only(b)?,
+    ]
+}
+
+/// The report. It names failed probes only: a leak must not leak again here.
+pub fn report(checks: Vec<Check>, json: bool) -> (str, bool) {
+    let lines: Vec<str> = []
+    let items: Vec<str> = []
+    let passed: u64 = 0
+    let leaked: u64 = 0
+    let probes: u64 = 0
+    for i in 0..checks.len() {
+        let c = checks[i]
+        let good = c.passed()
+        if good { passed += 1 }
+        leaked += c.leaked
+        probes += c.probes
+        lines.push("${if good { "PASS" } else { "FAIL" }} ${i + 1}/${checks.len()} ${c.name}: ${c.probes} probes, ${c.leaked} bytes leaked")
+        for f in c.failed { lines.push("     $f") }
+        items.push("{\"name\":${bcloud.clean.quote(c.name)},\"passed\":$good,\"probes\":${c.probes},\"leaked_bytes\":${c.leaked},\"failed\":${bcloud.clean.quote_all(c.failed)}}")
+    }
+    lines.push("$passed/${checks.len()} passed, $probes probes, $leaked bytes leaked")
+    let whole = passed == checks.len() && passed == 11
+    let text = if json { "{\"passed\":$passed,\"total\":${checks.len()},\"leaked_bytes\":$leaked,\"checks\":[${std.text.join(items, ",")}]}" } else { std.text.join(lines, "\n") }
+    (text, whole)
+}
+
+test "torture: a leak is seen" {
+    assert leaked_bytes("the key is abcdefgh.", "xxabcdefghxx") == 8 && leaked_bytes("nothing", "abcdefghijkl") == 0
+    let c = Check { name: "x", probes: 1, leaked: 0, failed: [] }
+    c.watch(Bench { root: "", word: "abcdefghijkl", dense: "Q7xQ7xQ7xQ7x" }, "text", "it is abcdefghijkl")
+    let shown = report([c.clone()], true)
+    assert !c.passed() && c.leaked == 12 && !shown.0.contains("abcdef") && !shown.1
+}
+
+test "torture: all checks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcloud-t-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("root")?
+        std.sys.Fs.make_dir_all(root)?
+        let result = report(run_all(root)?, false)
+        if !result.1 { std.sys.Stdio.eprintln(result.0) }
+        assert result.1
+    }
+}

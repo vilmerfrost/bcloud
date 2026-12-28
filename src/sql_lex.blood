@@ -1,0 +1,203 @@
+namespace bcloud.sql
+
+// Cuts SQL into tokens the way PostgreSQL does with `standard_conforming_strings = on`. What it cannot cut
+// is refused. Nobody has to trust that both lexers agree, though: the parser writes the statement anew from
+// these tokens, so PostgreSQL never sees the text that came in.
+
+/// Why a statement was refused. `why` is a fixed text and never repeats a part of the statement.
+pub struct Refused { pub why: str, pub at: u64 = 0 }
+
+pub fn Refused.message(r: Refused) -> str { "refused: ${r.why} (at byte ${r.at})" }
+
+pub const MAX_SQL: u64 = 65_536
+/// PostgreSQL cuts longer names off, so a longer one would not be the name that was checked.
+const MAX_NAME: u64 = 63
+
+@derive(Copy, Eq)
+priv enum Tok { Word, Quoted, Text, Number, Op, Punct, End }
+
+priv struct Token { kind: Tok, text: str, at: u64 }
+
+priv fn is_name_start(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' || b >= 128 }
+priv fn is_name_byte(b: u8) -> bool { is_name_start(b) || std.text.is_ascii_digit(b) || b == '$' }
+priv fn is_op_byte(b: u8) -> bool { std.bytes.find_byte(b"+-*/<>=~!@#%^&|`?", 0, 17, b) < 17 }
+
+priv fn at_byte(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+priv fn utf8(b: std.bytes.Bytes, at: u64) -> str fails { Refused } {
+    b.to_str() catch { std.Malformed { .. } => fail Refused { why: "text that is not UTF-8", at } }
+}
+
+/// Past the blanks and comments at `from`. Block comments nest, and `\r` ends a line comment too.
+priv fn skip_space(s: str, from: u64) -> u64 fails { Refused } {
+    let i = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || (b >= 9 && b <= 13) { i += 1; continue }
+        if b == '-' && at_byte(s, i + 1) == '-' {
+            while i < s.len() && s.byte(i) != '\n' && s.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b == '/' && at_byte(s, i + 1) == '*' {
+            let start = i
+            let depth: u64 = 1
+            i += 2
+            while depth > 0 {
+                if i + 1 >= s.len() { fail Refused { why: "a comment that never ends", at: start } }
+                if s.byte(i) == '/' && s.byte(i + 1) == '*' { depth += 1; i += 2 }
+                else if s.byte(i) == '*' && s.byte(i + 1) == '/' { depth -= 1; i += 2 }
+                else { i += 1 }
+            }
+            continue
+        }
+        break
+    }
+    i
+}
+
+/// What stands between two `quote` bytes from `from` on, a doubled one standing for itself.
+priv fn quoted(s: str, from: u64, quote: u8, mut end: u64) -> std.bytes.Bytes fails { Refused } {
+    let out = std.bytes.Bytes.new()
+    let i = from
+    loop {
+        if i >= s.len() { fail Refused { why: "a quote that never closes", at: from } }
+        let b = s.byte(i)
+        if b == quote {
+            if at_byte(s, i + 1) != quote { break }
+            i += 1
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    end = i + 1
+    out
+}
+
+priv fn hex_run(b: [u8], from: u64, n: u64, at: u64) -> u32 fails { Refused } {
+    if from + n > b.len() { fail Refused { why: "a bad Unicode escape", at } }
+    let v: u32 = 0
+    for i in from..from + n {
+        let .Some(d) = std.enc.hex_nibble(b[i]) else { fail Refused { why: "a bad Unicode escape", at } }
+        v = v * 16 + d.to_u32()
+    }
+    v
+}
+
+/// `pg_\0072ead_file` -> `pg_read_file`.
+priv fn unicode_escapes(raw: [u8], at: u64) -> str fails { Refused } {
+    let out: str = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    let plain = std.bytes.Bytes.new()
+    while i < raw.len() {
+        if raw[i] != '\\' { plain.push_byte(raw[i]); i += 1; continue }
+        out.push(utf8(plain, at)?)
+        plain.clear()
+        if i + 1 < raw.len() && raw[i + 1] == '\\' { plain.push_byte('\\'); i += 2; continue }
+        let long = i + 1 < raw.len() && raw[i + 1] == '+'
+        start = if long { i + 2 } else { i + 1 }
+        let n: u64 = if long { 6 } else { 4 }
+        let c = hex_run(raw, start, n, at)?
+        let .Some(ch) = std.text.Char.check(c) else { fail Refused { why: "a bad Unicode escape", at } }
+        if c == 0 { fail Refused { why: "a bad Unicode escape", at } }
+        std.text.push_char(mut out, ch)
+        i = start + n
+    }
+    out.push(utf8(plain, at)?)
+    out
+}
+
+priv fn check_name(name: str, at: u64) fails { Refused } {
+    if name.len() == 0 || name.len() > MAX_NAME { fail Refused { why: "a name that is empty or longer than 63 bytes", at } }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < ' ' || b == '"' || b == '\'' || b == '\\' || b == 127 { fail Refused { why: "a name with quotes, backslashes or control bytes", at } }
+    }
+}
+
+/// One token. The escapes of an `E'...'` string are not needed, so a string that holds one is refused.
+priv fn lex_one(s: str, at: u64, mut end: u64) -> Token fails { Refused } {
+    let b = s.byte(at)
+    let next = at_byte(s, at + 1)
+    if b == '\'' {
+        let body = quoted(s, at + 1, '\'', mut end)?
+        return Token { kind: .Text, text: utf8(body, at)?, at }
+    }
+    if b == '"' {
+        let name = utf8(quoted(s, at + 1, '"', mut end)?, at)?
+        check_name(name, at)?
+        return Token { kind: .Quoted, text: name, at }
+    }
+    if (b == 'u' || b == 'U') && next == '&' && (at_byte(s, at + 2) == '"' || at_byte(s, at + 2) == '\'') {
+        let quote = s.byte(at + 2)
+        let text = unicode_escapes(quoted(s, at + 3, quote, mut end)?.view_of(), at)?
+        if quote == '\'' { return Token { kind: .Text, text, at } }
+        check_name(text, at)?
+        return Token { kind: .Quoted, text, at }
+    }
+    if next == '\'' && std.text.is_ascii_alpha(b) {
+        if b != 'e' && b != 'E' { fail Refused { why: "a bit or national string", at } }
+        let body = quoted(s, at + 2, '\'', mut end)?
+        if std.bytes.find_byte(body.view_of(), 0, body.len(), '\\') < body.len() { fail Refused { why: "a backslash in an E'' string", at } }
+        return Token { kind: .Text, text: utf8(body, at)?, at }
+    }
+    if is_name_start(b) {
+        let i = at
+        while i < s.len() && is_name_byte(s.byte(i)) { i += 1 }
+        end = i
+        let name = std.text.ascii_lower_str(s[at..i].clone())
+        check_name(name, at)?
+        return Token { kind: .Word, text: name, at }
+    }
+    if std.text.is_ascii_digit(b) || (b == '.' && std.text.is_ascii_digit(next)) {
+        let i = at
+        let dots: u64 = 0
+        while std.text.is_ascii_digit(at_byte(s, i)) || at_byte(s, i) == '.' { if s.byte(i) == '.' { dots += 1 }; i += 1 }
+        if dots > 1 || is_name_byte(at_byte(s, i)) || i - at > 64 { fail Refused { why: "a number in an unknown form", at } }
+        end = i
+        return Token { kind: .Number, text: s[at..i].clone(), at }
+    }
+    if b == '$' {
+        let i = at + 1
+        if std.text.is_ascii_digit(next) { fail Refused { why: "a parameter", at } }
+        while i < s.len() && is_name_byte(s.byte(i)) && s.byte(i) != '$' { i += 1 }
+        if at_byte(s, i) != '$' { fail Refused { why: "a lone dollar sign", at } }
+        let tag = s[at..i + 1].clone()
+        let close = s.find_from(tag, i + 1) catch { NotFound { .. } => fail Refused { why: "a dollar quote that never closes", at } }
+        end = close + tag.len()
+        return Token { kind: .Text, text: s[i + 1..close].clone(), at }
+    }
+    if is_op_byte(b) {
+        let i = at
+        let special = false
+        while i < s.len() && is_op_byte(s.byte(i)) {
+            let c = s.byte(i)
+            if i > at && ((c == '-' && at_byte(s, i + 1) == '-') || (c == '/' && at_byte(s, i + 1) == '*')) { break }
+            if std.bytes.find_byte(b"~!@#%^&|`?", 0, 10, c) < 10 { special = true }
+            i += 1
+        }
+        while !special && i > at + 1 && (s.byte(i - 1) == '+' || s.byte(i - 1) == '-') { i -= 1 }
+        end = i
+        return Token { kind: .Op, text: s[at..i].clone(), at }
+    }
+    if b == ':' && next == ':' { end = at + 2; return Token { kind: .Punct, text: "::", at } }
+    if b == '(' || b == ')' || b == ',' || b == '.' || b == ';' {
+        end = at + 1
+        return Token { kind: .Punct, text: s[at..at + 1].clone(), at }
+    }
+    fail Refused { why: "a character that no allowed statement needs", at }
+}
+
+priv fn lex(s: str) -> Vec<Token> fails { Refused } {
+    if s.len() > MAX_SQL { fail Refused { why: "a statement over 65536 bytes" } }
+    if std.text.find_byte_in(s, 0, s.len(), 0) < s.len() { fail Refused { why: "a NUL byte" } }
+    let out: Vec<Token> = []
+    let i = skip_space(s, 0)?
+    while i < s.len() {
+        let end = i
+        out.push(lex_one(s, i, mut end)?)
+        i = skip_space(s, end)?
+    }
+    out.push(Token { kind: .End, text: "", at: s.len() })
+    out
+}

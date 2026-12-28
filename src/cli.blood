@@ -1,0 +1,131 @@
+namespace bcloud.app
+
+pub const VERSION: str = "2.0.0"
+
+const HELP: str = r#"bcloud: looks at databases, containers and cloud files without showing a secret
+
+  bcloud pg query <sql>            run one SELECT, WITH ... SELECT, EXPLAIN or SHOW
+      --max-rows N                 at most N rows (default 100)
+  bcloud pg schema [table]         tables, columns and types
+      --url-env NAME               variable with the connection URL (default DATABASE_URL)
+      --env-file FILE --key KEY    take the connection URL from a file instead
+  bcloud env-audit <file>          keys and structure of an .env, YAML or JSON file, never a value
+      --require A,B                keys that have to be there
+      --example FILE               a file whose keys have to be there
+  bcloud docker ps [--all]         containers of the local daemon
+  bcloud docker logs <container>   the end of a log, redacted   --tail N (default 200)
+  bcloud docker inspect <container>
+  bcloud bicep audit [dir]         secrets, public access and TLS in .bicep files, and all resources
+  bcloud mcp                       MCP server on stdin and stdout
+  bcloud torture-check --all       attack this build and count what leaks
+
+  --json                           JSON instead of text
+  --root DIR                       the folder that no file may lead out of (default .)
+
+Exit status: 0 fine, 1 refused, failed or found something, 2 wrong usage.
+bcloud.toml in the root widens what is allowed. BCLOUD_OFF=1 switches everything off.
+"#
+
+/// Command line arguments, held against the flags a command knows.
+priv struct Args { words: Vec<str>, flags: Vec<str>, values: Vec<(str, str)> }
+
+priv fn read_args(args: Vec<str>, flags: [str], valued: [str]) -> Args fails { Failure } {
+    let out = Args { words: [], flags: [], values: [] }
+    let i: u64 = 0
+    let plain = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if plain || !a.starts_with("-") { out.words.push(a); continue }
+        if a == "--" { plain = true; continue }
+        if bcloud.names.one_of(a, flags) { out.flags.push(a); continue }
+        if !bcloud.names.one_of(a, valued) { fail usage("a flag that this command does not know; see bcloud --help") }
+        if i >= args.len() || args[i].starts_with("-") { fail usage("a flag without its value; see bcloud --help") }
+        if out.value(a) != "" { fail usage("a flag that stands there twice") }
+        out.values.push((a, args[i].clone()))
+        i += 1
+    }
+    out
+}
+
+priv fn Args.value(a: Args, name: str) -> str {
+    for v in a.values { if v.0 == name { return v.1.clone() } }
+    ""
+}
+priv fn Args.number(a: Args, name: str, fallback: u64) -> u64 fails { Failure } {
+    let v = a.value(name)
+    if v == "" { return fallback }
+    std.num.parse_u64(v) catch { std.Malformed { .. } => fail usage("a flag that needs a number"), std.Overflow { .. } => fail usage("a flag that needs a smaller number") }
+}
+priv fn Args.one(a: Args, what: str) -> str fails { Failure } {
+    if a.words.len() != 1 { fail usage("exactly one $what is needed") }
+    a.words[0].clone()
+}
+priv fn Args.none(a: Args) fails { Failure } { if a.words.len() > 0 { fail usage("an argument too many; see bcloud --help") } }
+
+priv fn container_of(a: Args) -> str fails { Failure } {
+    let named = a.value("--container")
+    if named == "" { return a.one("container")? }
+    a.none()?
+    named
+}
+
+const PG_FLAGS: [str; 4] = ["--url-env", "--env-file", "--key", "--max-rows"]
+
+priv fn pg_call(a: Args) -> PgCall fails { Failure } {
+    PgCall { url_env: a.value("--url-env"), env_file: a.value("--env-file"), key: a.value("--key"), max_rows: a.number("--max-rows", 100)? }
+}
+
+priv fn dispatch(s: Settings, command: str, rest: Vec<str>) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
+    match command {
+        "pg query" => { let a = read_args(rest, [], PG_FLAGS)?; pg_query(s, a.one("statement")?, pg_call(a)?)? }
+        "pg schema" => {
+            let a = read_args(rest, [], PG_FLAGS)?
+            if a.words.len() > 1 { fail usage("one table at most") }
+            pg_schema(s, if a.words.len() == 1 { a.words[0].clone() } else { "" }, pg_call(a)?)?
+        }
+        "env-audit" => {
+            let a = read_args(rest, [], ["--require", "--example"])?
+            env_audit(s, a.one("file")?, [k.trim() for k in a.value("--require").split(",") if k.trim() != ""], a.value("--example"))?
+        }
+        "docker ps" => { let a = read_args(rest, ["--all"], [])?; a.none()?; docker_ps(s, a.flags.len() > 0)? }
+        "docker logs" => { let a = read_args(rest, [], ["--container", "--tail"])?; docker_logs(s, container_of(a)?, a.number("--tail", 200)?)? }
+        "docker inspect" => { let a = read_args(rest, [], ["--container"])?; docker_inspect(s, container_of(a)?)? }
+        "bicep audit" => {
+            let a = read_args(rest, [], [])?
+            if a.words.len() > 1 { fail usage("one folder at most") }
+            bicep_audit(s, if a.words.len() == 1 { a.words[0].clone() } else { "." })?
+        }
+        _ => fail usage("no such command; see bcloud --help"),
+    }
+}
+
+/// Runs one command line (without the program name) and gives back what it prints.
+pub fn run(base: Settings, args: Vec<str>) -> Outcome needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } {
+    let json = false
+    let root = base.root.clone()
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    let plain = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" { plain = true }
+        if !plain && a == "--json" { json = true }
+        else if !plain && a == "--root" && i < args.len() { root = args[i].clone(); i += 1 }
+        else { rest.push(a) }
+    }
+    if rest.len() == 0 || rest[0] == "--help" || rest[0] == "-h" || rest[0] == "help" { return Outcome { code: 0, out: HELP.clone(), err: "" } }
+    if rest[0] == "--version" { return Outcome { code: 0, out: "bcloud $VERSION\n", err: "" } }
+    if base.off { return Outcome { code: 0, out: if json { "{\"ok\":true,\"disabled\":true}\n" } else { "bcloud is off (BCLOUD_OFF=1); nothing was read\n" }, err: "" } }
+    let command = rest.remove(0) ?? ""
+    if (command == "pg" || command == "docker" || command == "bicep") && rest.len() > 0 { command = "$command ${rest.remove(0) ?? ""}" }
+    try {
+        let r = dispatch(Settings { root, ..base.clone() }, command, rest)?
+        Outcome { code: if r.bad { 1 } else { 0 }, out: "${if json { bcloud.clean.json(r.json, WITHHELD) } else { bcloud.clean.text(r.text) }}\n", err: "" }
+    } catch { e => {
+        let code: u8 = if e.code == "usage" { 2 } else { 1 }
+        if json { Outcome { code, out: "${bcloud.clean.json(error_json(e), WITHHELD)}\n", err: "" } } else { Outcome { code, out: "", err: bcloud.clean.text("bcloud: ${e.code}: ${e.why}\n") } }
+    } }
+}
+

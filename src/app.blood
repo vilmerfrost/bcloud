@@ -1,0 +1,192 @@
+namespace bcloud.app
+
+// The commands, for the terminal and for MCP alike. A command makes one `Result_`; `finish` sends it through the
+// redactor once more. Nothing else in the program writes output.
+
+/// What the environment says. `main` reads it, tests make it up.
+pub struct Settings {
+    pub root: str = ".",
+    pub database_url: str = "",
+    pub docker_host: str = "",
+    pub home: str = "",
+    /// `BCLOUD_OFF=1`: every command answers at once that it is off, and reads nothing.
+    pub off: bool = false,
+}
+
+/// What a program run leaves behind.
+pub struct Outcome { pub code: u8, pub out: str, pub err: str }
+
+/// Every reason to fail. `why` holds nothing that came from outside.
+pub struct Failure { pub code: str, pub why: str }
+
+/// An answer as JSON and as text. `bad`: the audit found something that has to be fixed.
+pub struct Result_ { pub json: str, pub text: str, pub bad: bool }
+
+priv fn usage(why: str) -> Failure { Failure { code: "usage", why: why.clone() } }
+
+/// A whole number as JSON writes it: `-12`, not `007` or `NaN`.
+priv fn is_integer(s: str) -> bool { s == "${std.num.parse_i64(s) ?? 0}" }
+
+priv fn b(x: bool) -> str { if x { "true" } else { "false" } }
+
+pub fn error_json(f: Failure) -> str { "{\"ok\":false,\"error\":{\"code\":${bcloud.clean.quote(f.code)},\"message\":${bcloud.clean.quote(f.why)}}}" }
+
+pub const WITHHELD: str = "{\"ok\":false,\"error\":{\"code\":\"withheld\",\"message\":\"the answer held something that looks like a secret\"}}"
+
+// ---- PostgreSQL
+
+pub struct PgCall { pub url_env: str = "", pub env_file: str = "", pub key: str = "", pub max_rows: u64 = 100 }
+
+/// The connection URL comes from the environment or from a file, never from the command line, where every other user
+/// of the machine could read it.
+priv fn url_of(s: Settings, c: PgCall) -> str needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    if c.env_file != "" {
+        return try { bcloud.env.connection_url(s.root, c.env_file, if c.key == "" { "DATABASE_URL" } else { c.key })? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    }
+    if c.key != "" { fail usage("--key needs --env-file") }
+    if c.url_env != "" { return std.sys.Env.var(c.url_env) ?? fail usage("that environment variable is not set") }
+    if s.database_url == "" { fail usage("set DATABASE_URL, or name a variable with --url-env or a file with --env-file") }
+    s.database_url.clone()
+}
+
+priv fn config(s: Settings) -> bcloud.config.Config needs { std.sys.Fs } fails { Failure } {
+    try { bcloud.config.load(s.root)? } catch { e => fail Failure { code: "bad_config", why: e.why.clone() } }
+}
+
+pub fn pg_query(s: Settings, sql: str, c: PgCall) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { Failure } {
+    let cfg = config(s)?
+    // Before the URL is even read.
+    let _ = try { bcloud.sql.plan(sql, cfg.sensitive_columns)? } catch { e => fail Failure { code: "sql_refused", why: e.message() } }
+    let url = url_of(s, c)?
+    let a = try { bcloud.pg.query(url, cfg, sql, c.max_rows)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    let heads: Vec<str> = []
+    let names: Vec<str> = []
+    for col in a.columns {
+        let name = bcloud.clean.one_line(bcloud.clean.text(col.name))
+        heads.push(if col.hidden == "" { "{\"name\":${bcloud.clean.quote(name)}}" } else { "{\"name\":${bcloud.clean.quote(name)},\"hidden\":${bcloud.clean.quote(col.hidden)}}" })
+        names.push(name)
+    }
+    let rows: Vec<str> = []
+    let lines: Vec<str> = [std.text.join(names, " | ")]
+    for row in a.rows {
+        let js: Vec<str> = []
+        let ts: Vec<str> = []
+        for i in 0..row.len() {
+            if row[i] is .Some(v) {
+                let plain = a.columns[i].number && a.columns[i].hidden == "" && is_integer(v)
+                js.push(if plain { v.clone() } else { bcloud.clean.quote(v) })
+                ts.push(bcloud.clean.one_line(v))
+            } else { js.push("null"); ts.push("NULL") }
+        }
+        rows.push("[${std.text.join(js, ",")}]")
+        lines.push(std.text.join(ts, " | "))
+    }
+    lines.push(if a.more { "(${a.rows.len()} rows, and there are more)" } else { "(${a.rows.len()} rows)" })
+    Result_ { json: "{\"ok\":true,\"columns\":[${std.text.join(heads, ",")}],\"rows\":[${std.text.join(rows, ",")}],\"more\":${b(a.more)}}", text: std.text.join(lines, "\n"), bad: false }
+}
+
+pub fn pg_schema(s: Settings, table: str, c: PgCall) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { Failure } {
+    let cfg = config(s)?
+    let url = url_of(s, c)?
+    let list = try { bcloud.pg.schema(url, cfg, table)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    let tables: Vec<str> = []
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < list.len() {
+        let name = bcloud.clean.one_line(list[i].table)
+        let cols: Vec<str> = []
+        lines.push("$name (${list[i].kind})")
+        let j = i
+        while j < list.len() && list[j].table == list[i].table {
+            let field = list[j]
+            let col = bcloud.clean.one_line(field.name)
+            let more = "${if field.required { ",\"required\":true" } else { "" }}${if field.sensitive { ",\"sensitive\":true" } else { "" }}"
+            cols.push("{\"column\":${bcloud.clean.quote(col)},\"type\":${bcloud.clean.quote(field.data_type)}$more}")
+            lines.push("  $col ${field.data_type}${if field.required { " not null" } else { "" }}${if field.sensitive { "  (sensitive, redacted)" } else { "" }}")
+            j += 1
+        }
+        tables.push("{\"table\":${bcloud.clean.quote(name)},\"kind\":${bcloud.clean.quote(list[i].kind)},\"columns\":[${std.text.join(cols, ",")}]}")
+        i = j
+    }
+    if lines.len() == 0 { lines.push("no tables") }
+    Result_ { json: "{\"ok\":true,\"tables\":[${std.text.join(tables, ",")}]}", text: std.text.join(lines, "\n"), bad: false }
+}
+
+// ---- Files
+
+pub fn env_audit(s: Settings, file: str, require: Vec<str>, example: str) -> Result_ needs { std.sys.Fs } fails { Failure } {
+    let wanted = require.clone()
+    if wanted.len() == 0 && example == "" { wanted = config(s)?.required_env_keys.clone() }
+    let r = try { bcloud.env.audit(s.root, file, wanted, example)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    let keys: Vec<str> = []
+    let lines: Vec<str> = ["${r.format}: ${r.keys.len()} keys, ${r.key_blocks} private key blocks, ${r.unclear} unclear lines"]
+    for k in r.keys {
+        let more = "${if k.empty { ",\"empty\":true" } else { "" }}${if k.sensitive { ",\"sensitive\":true" } else { "" }}"
+        keys.push("{\"key\":${bcloud.clean.quote(k.name)},\"line\":${k.line}$more}")
+        lines.push("  ${k.line}  ${k.name}${if k.empty { "  (empty)" } else { "" }}${if k.sensitive { "  (sensitive)" } else { "" }}")
+    }
+    if r.open_quote { lines.push("a quote never closes") }
+    if r.doubled.len() > 0 { lines.push("more than once: ${std.text.join(r.doubled, ", ")}") }
+    if r.missing.len() > 0 { lines.push("missing or empty: ${std.text.join(r.missing, ", ")}") }
+    Result_ {
+        json: "{\"ok\":true,\"format\":\"${r.format}\",\"keys\":[${std.text.join(keys, ",")}],\"missing\":${bcloud.clean.quote_all(r.missing)},\"doubled\":${bcloud.clean.quote_all(r.doubled)},\"key_blocks\":${r.key_blocks},\"unclear_lines\":${r.unclear},\"open_quote\":${b(r.open_quote)}}",
+        text: std.text.join(lines, "\n"),
+        bad: r.missing.len() > 0 || r.open_quote,
+    }
+}
+
+pub fn bicep_audit(s: Settings, dir: str) -> Result_ needs { std.sys.Fs } fails { Failure } {
+    let r = try { bcloud.bicep.audit(s.root, dir)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    let finds: Vec<str> = []
+    let lines: Vec<str> = ["${r.files} files, ${r.resources.len()} resources, ${r.findings.len()} findings"]
+    let bad = false
+    for f in r.findings {
+        let level = match f.severity { .High => "high", .Medium => "medium", .Low => "low" }
+        if f.severity is .High { bad = true }
+        finds.push("{\"rule\":\"${f.rule}\",\"severity\":\"$level\",\"file\":${bcloud.clean.quote(f.file)},\"line\":${f.line},\"at\":${bcloud.clean.quote(f.name)}}")
+        lines.push("  $level  ${f.rule}  ${f.file}:${f.line}  ${f.name}")
+    }
+    let resources: Vec<str> = []
+    for x in r.resources {
+        resources.push("{\"symbol\":${bcloud.clean.quote(x.symbol)},\"type\":${bcloud.clean.quote(x.kind)},\"file\":${bcloud.clean.quote(x.file)},\"line\":${x.line}${if x.existing { ",\"existing\":true" } else { "" }}}")
+        lines.push("  resource  ${x.kind}  ${x.file}:${x.line}  ${x.symbol}")
+    }
+    if r.skipped > 0 { lines.push("${r.skipped} files or folders were not read: ${std.text.join(r.skipped_why, "; ")}") }
+    Result_ { json: "{\"ok\":true,\"files\":${r.files},\"skipped\":${r.skipped},\"findings\":[${std.text.join(finds, ",")}],\"resources\":[${std.text.join(resources, ",")}]}", text: std.text.join(lines, "\n"), bad }
+}
+
+// ---- Docker
+
+priv fn daemon(s: Settings) -> Vec<bcloud.docker.Endpoint> needs { std.sys.Fs } fails { Failure } {
+    let cfg = config(s)?
+    try { bcloud.docker.endpoint(s.docker_host, s.home, cfg.allowed_docker_hosts)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+}
+
+pub fn docker_ps(s: Settings, all_: bool) -> Result_ needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
+    let at = daemon(s)?
+    let list = try { bcloud.docker.ps(at, all_)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for c in list {
+        items.push("{\"id\":${bcloud.clean.quote(c.id)},\"name\":${bcloud.clean.quote(c.name)},\"image\":${bcloud.clean.quote(c.image)},\"state\":${bcloud.clean.quote(c.state)},\"status\":${bcloud.clean.quote(c.status)},\"ports\":${bcloud.clean.quote_all(c.ports)}}")
+        lines.push("${c.id}  ${c.name}  ${c.image}  ${c.status}  ${std.text.join(c.ports, ", ")}")
+    }
+    if lines.len() == 0 { lines.push("no containers") }
+    Result_ { json: "{\"ok\":true,\"containers\":[${std.text.join(items, ",")}]}", text: std.text.join(lines, "\n"), bad: false }
+}
+
+pub fn docker_logs(s: Settings, container: str, tail: u64) -> Result_ needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
+    try { bcloud.docker.check_container(container)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    let at = daemon(s)?
+    let text = try { bcloud.docker.logs(at, container, tail)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    Result_ { json: "{\"ok\":true,\"log\":${bcloud.clean.quote(text)}}", text, bad: false }
+}
+
+pub fn docker_inspect(s: Settings, container: str) -> Result_ needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
+    try { bcloud.docker.check_container(container)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    let at = daemon(s)?
+    let d = try { bcloud.docker.inspect(at, container)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    let json = "{\"ok\":true,\"name\":${bcloud.clean.quote(d.name)},\"image\":${bcloud.clean.quote(d.image)},\"state\":${bcloud.clean.quote(d.state)},\"started\":${bcloud.clean.quote(d.started)},\"restarts\":${bcloud.clean.quote(d.restarts)},\"user\":${bcloud.clean.quote(d.user)},\"network\":${bcloud.clean.quote(d.network)},\"privileged\":${b(d.privileged)},\"read_only\":${b(d.read_only)},\"env_keys\":${bcloud.clean.quote_all(d.env_keys)},\"unclear_env\":${d.unclear_env},\"mounts\":${bcloud.clean.quote_all(d.mounts)},\"ports\":${bcloud.clean.quote_all(d.ports)}}"
+    let text = "${d.name}  ${d.image}  ${d.state}\nstarted ${d.started}, restarts ${d.restarts}, user ${if d.user == "" { "root" } else { d.user }}, network ${d.network}, privileged ${b(d.privileged)}, read only ${b(d.read_only)}\nenv keys: ${std.text.join(d.env_keys, ", ")}\nmounts: ${std.text.join(d.mounts, ", ")}\nports: ${std.text.join(d.ports, ", ")}"
+    Result_ { json, text, bad: false }
+}

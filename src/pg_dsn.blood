@@ -1,0 +1,122 @@
+namespace bcloud.pg
+
+// Connection URLs, and the question which hosts may be reached. No error repeats a part of the URL: when a URL
+// is cut in the wrong place, the password is what lands in the host.
+
+/// Why nothing came back. `code` is stable for programs; `why` is a fixed text, plus an SQLSTATE at most. What a
+/// server says is never passed on, because it quotes values: `invalid input syntax for type integer: "hunter2"`.
+pub struct PgError { pub code: str, pub why: str }
+
+pub struct Dsn { pub host: str, pub port: u16, pub user: str, priv password: str, pub database: str }
+
+priv fn bad_url(why: str) -> PgError { PgError { code: "bad_url", why: why.clone() } }
+
+priv fn percent(s: str) -> str fails { PgError } {
+    let raw = std.enc.percent_decode_bytes(std.bytes.of_str(s)) catch { std.Malformed { .. } => fail bad_url("a bad percent escape") }
+    let out = std.text.from_utf8(raw) catch { std.Malformed { .. } => fail bad_url("the URL is not UTF-8") }
+    if std.text.find_byte_in(out, 0, out.len(), 0) < out.len() { fail bad_url("a NUL byte") }
+    out
+}
+
+priv fn port_of(s: str) -> u16 fails { PgError } {
+    let n = std.num.parse_u64(s) catch { std.Malformed { .. } => fail bad_url("the port is not a number"), std.Overflow { .. } => fail bad_url("the port is out of range") }
+    if n == 0 || n > 65535 { fail bad_url("the port is out of range") }
+    n.to_u16()
+}
+
+priv fn cut(s: str, at: u64) -> (str, str) { (s[0..at].clone(), s[at + 1..].clone()) }
+
+/// `postgres://user:password@host:port/database`. The password reaches to the last `@` of the authority, so it
+/// may hold `@`, `)` and `:`.
+pub fn parse_dsn(raw: str) -> Dsn fails { PgError } {
+    let s = raw.trim()
+    let skip: u64 = if s.starts_with("postgres://") { 11 } else if s.starts_with("postgresql://") { 13 } else { fail bad_url("the URL has to start with postgres:// or postgresql://") }
+    let rest = s[skip..].clone()
+    let q = std.text.find_byte_in(rest, 0, rest.len(), '?')
+    if q < rest.len() {
+        let (main, query) = cut(rest, q)
+        rest = main
+        for part in query.split("&") {
+            if part.len() == 0 || part.starts_with("application_name=") || part.starts_with("connect_timeout=") { continue }
+            if part == "sslmode=disable" || part == "sslmode=prefer" || part == "sslmode=allow" { continue }
+            if part.starts_with("sslmode=") { fail bad_url("bcloud has no TLS, and this URL asks for it") }
+            // `host=`, `hostaddr=` and `service=` would lead somewhere else than the host that gets checked.
+            fail bad_url("the URL has an option that bcloud does not know")
+        }
+    }
+    let slash = std.text.find_byte_in(rest, 0, rest.len(), '/')
+    let database: str = ""
+    if slash < rest.len() {
+        let (main, db) = cut(rest, slash)
+        rest = main
+        database = percent(db)?
+    }
+    let user: str = "postgres"
+    let password: str = ""
+    let last: Option<u64> = .None
+    for i in 0..rest.len() { if rest.byte(i) == '@' { last = .Some(i) } }
+    if last is .Some(i) {
+        let (info, host) = cut(rest, i)
+        rest = host
+        let colon = std.text.find_byte_in(info, 0, info.len(), ':')
+        if colon < info.len() {
+            let (name, secret) = cut(info, colon)
+            user = percent(name)?
+            password = percent(secret)?
+        } else { user = percent(info)? }
+    }
+    let host = rest.clone()
+    let port: u16 = 5432
+    if rest.starts_with("[") {
+        let end = std.text.find_byte_in(rest, 0, rest.len(), ']')
+        if end == rest.len() { fail bad_url("the host is not complete") }
+        host = rest[1..end].clone()
+        if end + 1 < rest.len() {
+            if rest.byte(end + 1) != ':' { fail bad_url("the host is not complete") }
+            port = port_of(rest[end + 2..].clone())?
+        }
+    } else {
+        let colon = std.text.find_byte_in(rest, 0, rest.len(), ':')
+        if colon < rest.len() {
+            let (name, number) = cut(rest, colon)
+            host = name
+            port = port_of(number)?
+        }
+    }
+    if host.len() == 0 { host = "localhost" }
+    if user.len() == 0 { fail bad_url("the user is empty") }
+    if database.len() == 0 { database = user.clone() }
+    Dsn { host, port, user, password, database }
+}
+
+/// This machine by name or number. Only a full address counts, so `127.1` and `2130706433` do not.
+pub fn is_loopback(host: str) -> bool {
+    if bcloud.names.lower(host) == "localhost" { return true }
+    match try std.sys.Ipv4Addr.parse(host) { .Ok(ip) => { return ip.octets()[0] == 127 }, .Err(_) => () }
+    match try std.sys.Ipv6Addr.parse(host) { .Ok(ip) => ip == std.sys.Ipv6Addr.LOCALHOST, .Err(_) => false }
+}
+
+pub fn check_host(dsn: Dsn, allowed: Vec<str>) fails { PgError } {
+    if is_loopback(dsn.host) { return }
+    for a in allowed { if bcloud.names.lower(a) == bcloud.names.lower(dsn.host) { return } }
+    fail PgError { code: "host_refused", why: "the database is not on this machine; name its host in allowed_db_hosts in bcloud.toml to allow it" }
+}
+
+test "pg: connection URLs" {
+    let d = parse_dsn("postgres://app:p)a@s:s%2Fw@localhost:6000/shop?sslmode=disable")?
+    assert d.host == "localhost" && d.port == 6000 && d.user == "app" && d.password == "p)a@s:s/w" && d.database == "shop"
+    let e = parse_dsn("postgresql://app@[::1]:7/")?
+    assert e.host == "::1" && e.port == 7 && e.database == "app"
+    for bad in ["", "mysql://x", "postgres://u:hunter22@h:x/db", "postgres://u:hun/ter22@h/db", "postgres://localhost/db?host=198.51.100.10", "postgres://localhost/db?sslmode=require", "postgres://u:%zz@h/", "postgres://u:%00@h/"] {
+        let why = try { let _ = parse_dsn(bad)?; "" } catch { e => "${e.code} ${e.why}" }
+        assert why != "" && !why.contains("hunter22") && !why.contains("ter22")
+    }
+}
+
+test "pg: hosts" {
+    for h in ["localhost", "LOCALHOST", "127.0.0.1", "127.9.9.9", "::1"] { assert is_loopback(h) }
+    for h in ["198.51.100.10", "0.0.0.0", "::", "::ffff:198.51.100.10", "127.1", "2130706433", "0x7f.0.0.1", "localhost.example.com", "127.0.0.1.example.com", ""] { assert !is_loopback(h) }
+    let d = parse_dsn("postgres://u:p@db.example.com/x")?
+    assert try { check_host(d, [])?; false } catch { PgError { .. } => true }
+    check_host(d, ["DB.example.com"])?
+}

@@ -1,0 +1,289 @@
+namespace bcloud.bicep
+
+// Reads `.bicep` and `.bicepparam` files and reports what stands in them: resources, secrets written into the file,
+// public access and weak TLS. Nothing is compiled and no `az` runs. A finding names the rule, the place and the
+// property. It never holds the value.
+
+pub struct BicepError { pub code: str, pub why: str }
+
+@derive(Copy, Eq, Show)
+pub enum Severity { High, Medium, Low }
+
+pub struct Finding { pub rule: str, pub severity: Severity, pub file: str, pub line: u64, pub name: str }
+pub struct Resource { pub symbol: str, pub kind: str, pub file: str, pub line: u64, pub existing: bool }
+pub struct Report { pub files: u64, pub resources: Vec<Resource>, pub findings: Vec<Finding>, pub skipped: u64, pub skipped_why: Vec<str> = [] }
+
+const MAX_FILE: u64 = 2_097_152
+const MAX_FILES: u64 = 2000
+const MAX_DEPTH: u64 = 24
+/// Folders without files of one's own.
+const SKIP: [str; 6] = ["node_modules", ".git", ".blood", "vendor", "dist", "build"]
+
+@derive(Copy, Eq)
+priv enum T { Name, Text, Punct, Newline }
+/// `fixed`: a text without `${...}`.
+priv struct Tok { kind: T, text: str, line: u64, fixed: bool }
+
+priv fn at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+priv fn name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+/// Reads `'...'` from the byte after the quote; `end` is past the closing one. `${...}` may hold more quotes.
+priv fn read_text(s: str, from: u64, mut end: u64, mut fixed: bool, mut line: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = from
+    let depth: u64 = 0
+    let inner = false
+    fixed = true
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\n' { line += 1; if depth == 0 { break } }
+        if depth > 0 {
+            if b == '\'' { inner = !inner } else if !inner && b == '{' { depth += 1 } else if !inner && b == '}' { depth -= 1 }
+            i += 1
+            continue
+        }
+        if b == '\\' { out.push_byte(at(s, i + 1)); i += 2; continue }
+        if b == '$' && at(s, i + 1) == '{' { fixed = false; depth = 1; i += 2; continue }
+        if b == '\'' { break }
+        out.push_byte(b)
+        i += 1
+    }
+    end = std.num.min(i + 1, s.len())
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn lex(s: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\n' { out.push(Tok { kind: .Newline, text: "", line, fixed: true }); line += 1; i += 1; continue }
+        if b <= ' ' { i += 1; continue }
+        if b == '/' && at(s, i + 1) == '/' { while i < s.len() && s.byte(i) != '\n' { i += 1 }; continue }
+        if b == '/' && at(s, i + 1) == '*' {
+            i += 2
+            while i < s.len() && !(s.byte(i) == '*' && at(s, i + 1) == '/') { if s.byte(i) == '\n' { line += 1 }; i += 1 }
+            i = std.num.min(i + 2, s.len())
+            continue
+        }
+        let start = line
+        if b == '\'' && at(s, i + 1) == '\'' && at(s, i + 2) == '\'' {
+            let close = s.find_from("'''", i + 3) catch { NotFound { .. } => s.len() }
+            for k in i + 3..close { if s.byte(k) == '\n' { line += 1 } }
+            out.push(Tok { kind: .Text, text: s[i + 3..close].clone(), line: start, fixed: true })
+            i = std.num.min(close + 3, s.len())
+            continue
+        }
+        if b == '\'' {
+            let end = i
+            let fixed = true
+            let text = read_text(s, i + 1, mut end, mut fixed, mut line)
+            out.push(Tok { kind: .Text, text, line: start, fixed })
+            i = end
+            continue
+        }
+        if name_byte(b) {
+            let from = i
+            while i < s.len() && name_byte(s.byte(i)) { i += 1 }
+            out.push(Tok { kind: .Name, text: s[from..i].clone(), line, fixed: true })
+            continue
+        }
+        if b < 128 { out.push(Tok { kind: .Punct, text: s[i..i + 1].clone(), line, fixed: true }) }
+        i += 1
+    }
+    for _ in 0u64..6 { out.push(Tok { kind: .Newline, text: "", line, fixed: true }) }
+    out
+}
+
+priv fn is(t: Tok, kind: T, text: str) -> bool { t.kind == kind && t.text == text }
+
+/// Whether a text written into a file is a secret whatever the name before it says.
+priv fn is_secret_text(s: str) -> bool {
+    let small = bcloud.names.lower(s)
+    for part in ["accountkey=", "sharedaccesskey=", "password=", "pwd=", "sharedaccesssignature=", "&sig=", "?sig="] { if small.contains(part) { return true } }
+    bcloud.clean.text(s) != s
+}
+
+/// A value that is only a word for "none".
+priv fn is_blank(s: str) -> bool { s.trim() == "" || s.trim() == "null" }
+
+/// Properties about secrets that hold names, addresses or switches.
+priv fn is_about(name: str) -> bool {
+    let small = bcloud.names.lower(name)
+    for end in ["name", "uri", "url", "id", "permissions", "officer", "user", "store", "source", "reference", "ref", "identity"] { if small.ends_with(end) { return true } }
+    small == "secrets" || small == "keys"
+}
+
+/// What a property with a plain value says about access and TLS.
+priv fn judge(name: str, value: str, quoted: bool) -> Option<(str, Severity)> {
+    let n = bcloud.names.lower(name)
+    let v = bcloud.names.lower(value)
+    if n == "publicnetworkaccess" && v == "enabled" { return .Some(("public-network-access", Severity.High)) }
+    if n == "allowblobpublicaccess" && v == "true" { return .Some(("public-blob-access", Severity.High)) }
+    if n == "publicaccess" && quoted && (v == "blob" || v == "container") { return .Some(("public-blob-access", Severity.High)) }
+    if n == "adminuserenabled" && v == "true" { return .Some(("registry-admin-user", Severity.Medium)) }
+    if n == "sourceaddressprefix" && (v == "*" || v == "0.0.0.0/0" || v == "internet" || v == "any") { return .Some(("open-to-internet", Severity.High)) }
+    if n == "startipaddress" && v == "0.0.0.0" { return .Some(("open-to-internet", Severity.High)) }
+    if n == "defaultaction" && v == "allow" { return .Some(("network-default-allow", Severity.Medium)) }
+    if (n == "httpsonly" || n == "supportshttpstrafficonly") && v == "false" { return .Some(("https-not-enforced", Severity.High)) }
+    if (n == "allowinsecure" || n == "enablenonsslport") && v == "true" { return .Some(("https-not-enforced", Severity.High)) }
+    if n == "sslenforcement" && v == "disabled" { return .Some(("https-not-enforced", Severity.High)) }
+    if n == "ftpsstate" && v == "allallowed" { return .Some(("plain-ftp", Severity.Medium)) }
+    if n.contains("tlsversion") {
+        for old in ["1.0", "1.1", "tls1_0", "tls1_1", "tls10", "tls11", "tlsenforcementdisabled"] { if v == old { return .Some(("old-tls", Severity.High)) } }
+    }
+    .None
+}
+
+/// Settings that have to stand in a resource of this kind, and the rule when they do not.
+priv fn expected(kind: str) -> Vec<(str, str)> {
+    let k = bcloud.names.lower(kind)
+    if k == "microsoft.storage/storageaccounts" { return [("supportshttpstrafficonly", "https-not-stated"), ("minimumtlsversion", "tls-not-stated"), ("allowblobpublicaccess", "blob-access-not-stated")] }
+    if k == "microsoft.web/sites" { return [("httpsonly", "https-not-stated"), ("mintlsversion", "tls-not-stated")] }
+    if k == "microsoft.sql/servers" { return [("minimaltlsversion", "tls-not-stated")] }
+    if k == "microsoft.cache/redis" { return [("minimumtlsversion", "tls-not-stated")] }
+    []
+}
+
+priv fn skip_lines(toks: Vec<Tok>, from: u64) -> u64 {
+    let i = std.num.min(from, toks.len() - 1)
+    while i + 1 < toks.len() && toks[i].kind == T.Newline { i += 1 }
+    i
+}
+
+/// Reads one file into the report.
+pub fn scan_text(file: str, s: str, mut out: Report) {
+    let toks = lex(s)
+    let secure = false
+    // The resource whose body is open, with the brace depth it began at and the property names in it.
+    let open: Option<(u64, str, u64, str)> = .None
+    let depth: u64 = 0
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i + 5 < toks.len() {
+        let t = toks[i]
+        let fresh = i == 0 || toks[i - 1].kind == T.Newline
+        if is(t, .Punct, "{") { depth += 1 }
+        if is(t, .Punct, "}") {
+            depth = if depth > 0 { depth - 1 } else { 0 }
+            if open is .Some(o) && o.0 == depth {
+                for want in expected(o.1) { if !seen.contains(want.0) { out.findings.push(Finding { rule: want.1.clone(), severity: .Low, file: file.clone(), line: o.2, name: o.3.clone() }) } }
+                open = .None
+            }
+        }
+        if fresh && is(t, .Punct, "@") {
+            for k in i + 1..i + 5 { if is(toks[k], .Name, "secure") { secure = true } }
+            while toks[i].kind != T.Newline { i += 1 }
+            continue
+        }
+        if fresh && is(t, .Name, "resource") && toks[i + 1].kind == T.Name && toks[i + 2].kind == T.Text {
+            let full = toks[i + 2].text.clone()
+            let kind = full[0..std.text.find_byte_in(full, 0, full.len(), '@')].clone()
+            let existing = is(toks[i + 4], .Name, "existing") || is(toks[i + 3], .Name, "existing")
+            out.resources.push(Resource { symbol: toks[i + 1].text.clone(), kind: bcloud.clean.one_line(kind), file: file.clone(), line: t.line, existing })
+            if !existing && open is .None { open = .Some((depth, kind, t.line, toks[i + 1].text.clone())); seen.clear() }
+            i += 3
+            continue
+        }
+        if fresh && (is(t, .Name, "param") || is(t, .Name, "var")) && toks[i + 1].kind == T.Name {
+            let name = toks[i + 1].text.clone()
+            let k = i + 2
+            while toks[k].kind != T.Newline && !is(toks[k], .Punct, "=") { k += 1 }
+            let secret = secure || (bcloud.names.is_sensitive(name, []) && !is_about(name))
+            let has = is(toks[k], .Punct, "=")
+            let v = toks[skip_lines(toks, k + 1)]
+            if has && v.kind == T.Text && v.fixed && !is_blank(v.text) && (secret || is_secret_text(v.text)) {
+                out.findings.push(Finding { rule: "hardcoded-secret", severity: .High, file: file.clone(), line: v.line, name })
+            } else if t.text == "param" && secret && !secure && is(toks[i + 2], .Name, "string") {
+                out.findings.push(Finding { rule: "param-not-secure", severity: .Medium, file: file.clone(), line: t.line, name })
+            }
+            secure = false
+            i = if has { k + 1 } else { k }
+            if has && v.kind == T.Text { i = skip_lines(toks, i) + 1 }
+            continue
+        }
+        if fresh && is(t, .Name, "output") && toks[i + 1].kind == T.Name {
+            let name = toks[i + 1].text.clone()
+            let leaks = bcloud.names.is_sensitive(name, []) && !is_about(name)
+            let k = i + 2
+            while toks[k].kind != T.Newline {
+                if toks[k].kind == T.Name && bcloud.names.lower(toks[k].text).starts_with("list") && is(toks[k + 1], .Punct, "(") { leaks = true }
+                k += 1
+            }
+            if leaks && !secure { out.findings.push(Finding { rule: "secret-in-output", severity: .High, file: file.clone(), line: t.line, name }) }
+            secure = false
+            i += 2
+            continue
+        }
+        // `name: value`, where the name may stand in quotes.
+        if (t.kind == T.Name || t.kind == T.Text) && is(toks[i + 1], .Punct, ":") {
+            seen.push(bcloud.names.lower(t.text))
+            let v = toks[i + 2]
+            let name = if bcloud.env.is_key_name(t.text) { t.text.clone() } else { "(unusual name)" }
+            let more = is(toks[i + 3], .Punct, "?")
+            if v.kind == T.Text && v.fixed && !is_blank(v.text) && !more {
+                let secret = bcloud.names.is_sensitive(t.text, []) && !is_about(t.text)
+                if secret || is_secret_text(v.text) || (bcloud.names.lower(t.text) == "value" && labelled(toks, i)) {
+                    out.findings.push(Finding { rule: "hardcoded-secret", severity: .High, file: file.clone(), line: v.line, name: name.clone() })
+                }
+            }
+            if v.kind == T.Name || (v.kind == T.Text && v.fixed) {
+                if judge(t.text, v.text, v.kind == T.Text) is .Some(hit) { out.findings.push(Finding { rule: hit.0.clone(), severity: hit.1, file: file.clone(), line: t.line, name }) }
+            }
+            if !(v.kind == T.Punct) && v.kind != T.Newline { i += 3; continue }
+            i += 2
+            continue
+        }
+        if t.kind == T.Text && t.fixed && is_secret_text(t.text) { out.findings.push(Finding { rule: "hardcoded-secret", severity: .High, file: file.clone(), line: t.line, name: "(value)" }) }
+        i += 1
+    }
+}
+
+/// App settings: `{ name: 'DB_PASSWORD', value: '...' }`, with the name on this line or the ones around it.
+priv fn labelled(toks: Vec<Tok>, i: u64) -> bool {
+    let from = if i > 8 { i - 8 } else { 0 }
+    for k in from..std.num.min(i + 10, toks.len() - 2) {
+        if k < i && is(toks[k], .Punct, "}") { return false }
+        if is(toks[k], .Name, "name") && is(toks[k + 1], .Punct, ":") && toks[k + 2].kind == T.Text && bcloud.names.is_sensitive(toks[k + 2].text, []) { return true }
+        if k > i && is(toks[k], .Punct, "}") { return false }
+    }
+    false
+}
+
+/// Counts what was not read, and keeps each reason once.
+priv fn Report.skip(mut r: Report, why: str) {
+    r.skipped += 1
+    if !r.skipped_why.contains(why) { r.skipped_why.push(why.clone()) }
+}
+
+priv fn walk(root: str, rel: str, depth: u64, mut out: Report) needs { std.sys.Fs } fails { BicepError } {
+    if depth > MAX_DEPTH { out.skip("nested too deep"); return }
+    let policy = bsafe.fence.FencePolicy.default()
+    let here = bsafe.pinned.resolve_contained(root, if rel == "" { "." } else { rel }) catch { e => fail BicepError { code: "path_refused", why: e.message() } }
+    if !(here.stat.kind is .Dir) { fail BicepError { code: "path_refused", why: "not a folder" } }
+    let list = std.sys.Fs.list(here.path) catch { std.sys.IoError { .. } => { out.skip("the folder cannot be listed"); return } }
+    list.sort_by({ (a: std.sys.DirEntry, b: std.sys.DirEntry) -> std.Ordering => a.name.cmp(b.name) })
+    for e in list {
+        let path = if rel == "" { e.name.clone() } else { "$rel/${e.name}" }
+        if e.kind is .Dir {
+            if !bcloud.names.one_of(e.name, SKIP) { walk(root, path, depth + 1, mut out)? }
+            continue
+        }
+        if !e.name.ends_with(".bicep") && !e.name.ends_with(".bicepparam") { continue }
+        if out.files >= MAX_FILES { out.skip("too many files"); continue }
+        // A link that leads out of the root, a file behind the fence or one that is too large is counted, not read.
+        let file = bsafe.pinned.read_file_safe(policy, root, path, MAX_FILE) catch { e => { out.skip(e.message()); continue } }
+        out.files += 1
+        scan_text(bcloud.clean.one_line(bcloud.clean.text(path)), std.text.from_utf8_lossy(file.bytes), mut out)
+    }
+}
+
+/// Scans every Bicep file in the folder `dir` below `root`.
+pub fn audit(root: str, dir: str) -> Report needs { std.sys.Fs } fails { BicepError } {
+    let out = Report { files: 0, resources: [], findings: [], skipped: 0 }
+    let rel = if dir.starts_with("./") { dir[2..].clone() } else { dir.clone() }
+    while rel.ends_with("/") && rel.len() > 1 { rel = rel[0..rel.len() - 1].clone() }
+    walk(root, if rel == "." { "" } else { rel }, 0, mut out)?
+    out
+}

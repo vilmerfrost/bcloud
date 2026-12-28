@@ -1,0 +1,17 @@
+# Copy to bcloud.toml in the folder that bcloud runs in. Every key is optional.
+# Without this file bcloud talks to this machine only.
+
+# Database hosts, exactly as they stand in the connection URL. No wildcards. bcloud has no TLS: see README.
+allowed_db_hosts = ["db.example.com"]
+
+# Docker daemons as host:port.
+allowed_docker_hosts = ["build.example.com:2375"]
+
+# More column names to redact.
+sensitive_columns = ["badge_number"]
+
+# Keys that `bcloud env-audit` expects when neither --require nor --example is given.
+required_env_keys = ["DATABASE_URL"]
+
+# The most rows a query may return, 1 to 1000.
+max_rows = 200

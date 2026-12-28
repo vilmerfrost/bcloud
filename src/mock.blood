@@ -1,0 +1,270 @@
+namespace bcloud.mock
+
+// Servers for the attack suite: a PostgreSQL that answers from a script and sends secrets wherever the protocol has
+// room for text, and a Docker daemon that does the same. Both listen on this machine only and serve one client.
+
+@derive(Copy, Eq)
+pub enum Auth { Trust, Md5, Scram, BadSignature, NoProof, OldNonce, FewRounds, EndlessRounds, Clear, NoMechanism }
+
+pub struct Column { pub name: str, pub table: u32, pub attnum: u16, pub kind: u32 }
+/// The answer to every statement that holds `needle`.
+pub struct Canned { pub needle: str, pub columns: Vec<Column>, pub rows: Vec<Vec<str>> }
+
+pub struct Script {
+    pub auth: Auth = .Trust,
+    pub user: str = "app",
+    pub password: str = "",
+    pub read_only: bool = true,
+    /// Stands in every error and notice of the server.
+    pub canary: str = "",
+    pub canned: Vec<Canned> = [],
+    /// Sent instead of the answer to the first statement of the caller.
+    pub raw: Vec<u8> = [],
+}
+
+/// What the server saw: the statements, and every byte of the login.
+pub struct Seen { pub statements: Vec<str>, pub login: Vec<u8>, pub ready: bool }
+
+priv struct Peer { rx: std.bytes.Bytes }
+
+priv fn take(fd: std.os.Fd, mut p: Peer, n: u64) -> Option<Vec<u8>> needs { std.sys.Net } {
+    while p.rx.len() < n {
+        let got = std.sys.Net.recv(fd, mut p.rx) ?? 0
+        if got == 0 { return .None }
+    }
+    let out = p.rx.view_of()[0..n].to_vec()
+    p.rx.consume(n)
+    .Some(out)
+}
+
+priv fn message(fd: std.os.Fd, mut p: Peer) -> Option<(u8, Vec<u8>)> needs { std.sys.Net } {
+    let .Some(head) = take(fd, mut p, 5) else { return .None }
+    let r = std.bytes.Reader.new(head)
+    let tag = r.u8() ?? 0
+    let len = (r.u32_be() ?? 4).to_u64()
+    if len < 4 || len > 1_000_000 { return .None }
+    let .Some(body) = take(fd, mut p, len - 4) else { return .None }
+    .Some((tag, body))
+}
+
+priv fn put(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+    out.push_byte(tag)
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body)
+}
+
+priv fn put_login(mut out: std.bytes.Bytes, kind: u32, body: [u8]) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(kind)
+    b.push_bytes(body)
+    put(mut out, 'R', b.view_of())
+}
+
+priv fn put_error(mut out: std.bytes.Bytes, tag: u8, state: str, canary: str) {
+    let b = std.bytes.Bytes.new()
+    for part in ["SERROR", "C$state", "Minvalid input syntax for type integer: \"$canary\"", "DKey (password)=($canary) already exists", "Hpassword=$canary", "WPL/pgSQL $canary"] { b.push_str(part); b.push_byte(0) }
+    b.push_byte(0)
+    put(mut out, tag, b.view_of())
+}
+
+priv fn put_columns(mut out: std.bytes.Bytes, columns: Vec<Column>) {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(columns.len().to_u16())
+    for c in columns {
+        b.push_str(c.name)
+        b.push_byte(0)
+        b.push_u32_be(c.table)
+        b.push_u16_be(c.attnum)
+        b.push_u32_be(c.kind)
+        b.push_u16_be(0)
+        b.push_u32_be(0)
+        b.push_u16_be(0)
+    }
+    put(mut out, 'T', b.view_of())
+}
+
+priv fn put_row(mut out: std.bytes.Bytes, row: Vec<str>) {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(row.len().to_u16())
+    for v in row { b.push_u32_be(v.len().to_u32()); b.push_str(v) }
+    put(mut out, 'D', b.view_of())
+}
+
+priv fn send(fd: std.os.Fd, out: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.send(fd, out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn attribute(message: str, key: str) -> str {
+    for part in message.split(",") { if part.starts_with(key) { return part[key.len()..].clone() } }
+    ""
+}
+
+priv fn done(mut out: std.bytes.Bytes) { put_login(mut out, 0, b""); put(mut out, 'K', b"\0\0\0\x01\0\0\0\x02"); put(mut out, 'Z', b"I") }
+
+/// The server's half of the login. True when the client may go on.
+priv fn login(fd: std.os.Fd, mut p: Peer, s: Script, mut seen: Seen) -> bool needs { std.sys.Net } {
+    let .Some(head) = take(fd, mut p, 4) else { return false }
+    let r = std.bytes.Reader.new(head)
+    let len = (r.u32_be() ?? 0).to_u64()
+    if len < 8 || len > 10_000 { return false }
+    let .Some(hello) = take(fd, mut p, len - 4) else { return false }
+    seen.login = hello
+    let out = std.bytes.Bytes.new()
+    if s.auth == Auth.Trust { done(mut out); return send(fd, out) }
+    if s.auth == Auth.Clear {
+        put_login(mut out, 3, b"")
+        let _ = send(fd, out)
+        if message(fd, mut p) is .Some(m) { for x in m.1 { seen.login.push(x) } }
+        return false
+    }
+    if s.auth == Auth.Md5 {
+        put_login(mut out, 5, b"salt")
+        if !send(fd, out) { return false }
+        let .Some(m) = message(fd, mut p) else { return false }
+        for x in m.1 { seen.login.push(x) }
+        out.clear()
+        let good = std.text.from_utf8_lossy(m.1) == "${bcloud.pg.md5_answer(s.user, s.password, b"salt")}\0"
+        if good { done(mut out) } else { put_error(mut out, 'E', "28P01", s.canary) }
+        return send(fd, out) && good
+    }
+    put_login(mut out, 10, if s.auth == Auth.NoMechanism { "PLAIN\0\0" } else { "SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0" })
+    if !send(fd, out) { return false }
+    let .Some(first) = message(fd, mut p) else { return false }
+    for x in first.1 { seen.login.push(x) }
+    let text = std.text.from_utf8_lossy(first.1)
+    let start = text.find("n=,r=") catch { NotFound { .. } => return false }
+    let bare = text[start..].clone()
+    let nonce = "${attribute(bare, "r=")}srv"
+    if s.auth == Auth.OldNonce { nonce = "AAAAAAAAAAAAAAAAAAAAAAAA" }
+    let rounds: u32 = if s.auth == Auth.FewRounds { 1 } else if s.auth == Auth.EndlessRounds { 4_000_000_000 } else { 4096 }
+    let salt = "0123456789abcdef"
+    let second = "r=$nonce,s=${std.enc.base64_str(std.bytes.of_str(salt), std.enc.Base64.Standard)},i=$rounds"
+    out.clear()
+    put_login(mut out, 11, second)
+    if !send(fd, out) { return false }
+    let .Some(last) = message(fd, mut p) else { return false }
+    for x in last.1 { seen.login.push(x) }
+    let closing = std.text.from_utf8_lossy(last.1)
+    let cut = closing.find(",p=") catch { NotFound { .. } => return false }
+    let made = bcloud.pg.scram_proof(s.password, salt, rounds, "$bare,$second,${closing[0..cut]}") catch { bcloud.pg.PgError { .. } => return false }
+    out.clear()
+    if closing[cut + 3..] != made.proof { put_error(mut out, 'E', "28P01", s.canary); let _ = send(fd, out); return false }
+    if s.auth != Auth.NoProof { put_login(mut out, 12, "v=${if s.auth == Auth.BadSignature { "AAAA${made.signature}" } else { made.signature }}") }
+    done(mut out)
+    send(fd, out)
+}
+
+/// The tables of the script: `users`, and the view `people` that shows `password_hash` as `note`.
+priv fn catalog(sql: str) -> Option<Vec<Vec<str>>> {
+    if sql.contains("/*bcloud:find*/") {
+        if sql.contains("users") { return .Some([["20001"]]) }
+        if sql.contains("people") { return .Some([["20002"]]) }
+        return .Some([[""]])
+    }
+    if sql.contains("/*bcloud:relation*/") { return .Some([if sql.contains("20002") { ["public", "people", "v"] } else { ["public", "users", "r"] }]) }
+    if sql.contains("/*bcloud:view*/") { return .Some([["VIEWDEF people"]]) }
+    if sql.contains("/*bcloud:functions*/") { return .Some(if sql.contains("to_json") { [["to_json"]] } else { [] }) }
+    if sql.contains("/*bcloud:columns*/") {
+        if sql.contains("20002") { return .Some([["1", "id", "", "23"], ["2", "note", "", "25"], ["3", "who", "", "25"], ["4", "total", "", "20"]]) }
+        return .Some([["1", "id", "", "23"], ["2", "name", "", "25"], ["3", "password_hash", "", "25"], ["4", "comment", "", "25"], ["5", "author_id", "", "23"], ["6", "token", "", "25"]])
+    }
+    if sql.contains("/*bcloud:schema*/") { return .Some([["public", "users", "r", "password_hash", "text", "t"], ["public", "users", "r", "comment", "text", "f"]]) }
+    .None
+}
+
+priv fn view_columns() -> Vec<Column> {
+    [
+        Column { name: "id", table: 20001, attnum: 1, kind: 23 }, Column { name: "note", table: 20001, attnum: 3, kind: 25 },
+        Column { name: "who", table: 20001, attnum: 2, kind: 25 }, Column { name: "total", table: 0, attnum: 0, kind: 20 },
+    ]
+}
+
+/// Answers the statements of one client until it leaves.
+priv fn converse(fd: std.os.Fd, mut p: Peer, s: Script, mut seen: Seen) needs { std.sys.Net } {
+    let parsed: str = ""
+    loop {
+        let .Some(m) = message(fd, mut p) else { return }
+        let out = std.bytes.Bytes.new()
+        if m.0 == 'X' { return }
+        if m.0 == 'Q' {
+            let sql = std.text.from_utf8_lossy(m.1).replace("\0", "")
+            put_error(mut out, 'N', "00000", s.canary)
+            if catalog(sql) is .Some(rows) { for row in rows { put_row(mut out, row) } }
+            else if sql == "SHOW transaction_read_only" { put_row(mut out, [if s.read_only { "on" } else { "off" }]) }
+            put(mut out, 'C', b"OK\0")
+            put(mut out, 'Z', b"T")
+            seen.statements.push(sql)
+        } else if m.0 == 'P' {
+            let text = std.text.from_utf8_lossy(m.1)
+            parsed = text.replace("\0", "")
+            if parsed != "VIEWDEF people" { seen.statements.push(parsed.clone()) }
+            if s.raw.len() > 0 && parsed != "VIEWDEF people" {
+                // The client may hang up as soon as it has seen enough.
+                out.push_bytes(s.raw)
+                let _ = send(fd, out)
+                return
+            }
+            put(mut out, '1', b"")
+        } else if m.0 == 'D' {
+            if parsed == "VIEWDEF people" { put(mut out, 't', b"\0\0"); put_columns(mut out, view_columns()) }
+            else {
+                let found = false
+                for c in s.canned { if !found && parsed.contains(c.needle) { found = true; put(mut out, 't', b"\0\0"); put_columns(mut out, c.columns) } }
+                if !found { put_error(mut out, 'E', "22P02", s.canary) }
+            }
+        } else if m.0 == 'E' {
+            let found = false
+            for c in s.canned { if !found && parsed.contains(c.needle) {
+                found = true
+                for row in c.rows { put_row(mut out, row) }
+                put(mut out, 'C', b"SELECT\0")
+            } }
+        } else if m.0 == 'B' { put(mut out, '2', b"") } else if m.0 == 'S' { put(mut out, 'Z', b"T") }
+        if out.len() > 0 && !send(fd, out) { return }
+    }
+}
+
+/// Serves one client and tells what it sent.
+pub fn postgres(listener: std.os.Fd, s: Script) -> Seen needs { std.sys.Net } {
+    let seen = Seen { statements: [], login: [], ready: false }
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return seen }
+    defer std.sys.Net.close_quiet(move fd)
+    let p = Peer { rx: std.bytes.Bytes.new() }
+    seen.ready = login(fd, mut p, s, mut seen)
+    if seen.ready { converse(fd, mut p, s, mut seen) }
+    seen
+}
+
+/// Serves `count` requests of a Docker client: a list, a container and its log.
+pub fn docker(listener: std.os.Fd, count: u64, list: str, container: str, log: Vec<u8>) needs { std.sys.Net } {
+    for _ in 0..count {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+        defer std.sys.Net.close_quiet(move fd)
+        let rx = std.bytes.Bytes.new()
+        while std.bytes.find(rx.view_of(), 0, rx.len(), "\r\n\r\n") == rx.len() { if (std.sys.Net.recv(fd, mut rx) ?? 0) == 0 { break } }
+        let head = std.text.from_utf8_lossy(rx.view_of())
+        let body = std.bytes.Bytes.new()
+        if head.contains("/logs?") { body.push_bytes(log) } else if head.contains("/containers/json") { body.push_str(list) } else { body.push_str(container) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
+        // Small chunks, so that every secret is cut in two somewhere.
+        let at: u64 = 0
+        while at < body.len() {
+            let end = std.num.min(at + 7, body.len())
+            out.push_str("${end - at}\r\n")
+            out.push_bytes(body.view_of()[at..end])
+            out.push_str("\r\n")
+            at = end
+        }
+        out.push_str("0\r\n\r\n")
+        let _ = send(fd, out)
+    }
+}
+
+/// Hangs up on the first client. True when it had sent something before.
+pub fn touched(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    (std.sys.Net.recv(fd, mut rx) ?? 0) > 0
+}

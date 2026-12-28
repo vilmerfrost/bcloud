@@ -1,0 +1,10 @@
+Package {
+    name: "bcloud"
+    version: "2.0.0"
+    entry: "bcloud.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bsafe", source: .Path { path: "vendor/bsafe" }, caps: [.Fs] }
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+}

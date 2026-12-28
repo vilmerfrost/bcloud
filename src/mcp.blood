@@ -1,0 +1,157 @@
+namespace bcloud.mcp
+
+// MCP over stdin and stdout: one JSON-RPC 2.0 message on each line. A line may have 1 MiB; a longer one is thrown away
+// as it comes in, so it takes no memory.
+
+pub const MAX_LINE: u64 = 1_048_576
+const VERSIONS: [str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"]
+
+const PG_ARGS: str = r#""url_env":{"type":"string","description":"variable with the connection URL; default DATABASE_URL"},"env_file":{"type":"string","description":"file with the connection URL"},"key":{"type":"string","description":"its key in env_file"}"#
+
+priv struct Tool { name: str, about: str, props: str, required: str }
+
+priv fn tool(t: Tool) -> str {
+    "{\"name\":\"${t.name}\",\"description\":\"${t.about}\",\"inputSchema\":{\"type\":\"object\",\"properties\":{${t.props}},\"required\":[${t.required}],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}"
+}
+
+priv fn text(n: str, d: str) -> str { "\"$n\":{\"type\":\"string\",\"description\":\"$d\"}" }
+
+priv fn tools() -> str {
+    std.text.join([
+        tool(Tool { name: "bcloud_env_audit", about: "Keys and structure of an .env, YAML or JSON file. Never a value.", props: "${text("file", "path below the root")},\"require\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},${text("example", "file whose keys have to be there")}", required: "\"file\"" }),
+        tool(Tool { name: "bcloud_pg_query", about: "One reading SQL statement. Sensitive and computed columns come back redacted.", props: "${text("sql", "SELECT, WITH ... SELECT, EXPLAIN or SHOW")},\"max_rows\":{\"type\":\"integer\",\"minimum\":1},$PG_ARGS", required: "\"sql\"" }),
+        tool(Tool { name: "bcloud_pg_schema", about: "Tables, columns and types.", props: "${text("table", "only this table")},$PG_ARGS", required: "" }),
+        tool(Tool { name: "bcloud_docker_ps", about: "Containers of the local Docker daemon.", props: "\"all\":{\"type\":\"boolean\"}", required: "" }),
+        tool(Tool { name: "bcloud_docker_logs", about: "The end of a container's log, redacted.", props: "${text("container", "name or id")},\"tail\":{\"type\":\"integer\",\"minimum\":1}", required: "\"container\"" }),
+        tool(Tool { name: "bcloud_bicep_audit", about: "Secrets, public access, TLS and resources in .bicep files.", props: text("dir", "folder below the root; default ."), required: "" }),
+    ], ",")
+}
+
+priv fn reply(id: str, body: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}" }
+priv fn problem(id: str, code: i64, why: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${bcloud.clean.quote(why)}}}" }
+priv fn wrong(why: str) -> bcloud.app.Failure { bcloud.app.Failure { code: "usage", why: why.clone() } }
+
+priv fn text_arg(args: std.json.Value, name: str) -> str fails { bcloud.app.Failure } {
+    let .Some(v) = args.get_view(name) else { return "" }
+    v.as_str() ?? fail wrong("an argument has the wrong type")
+}
+priv fn number_arg(args: std.json.Value, name: str, fallback: u64) -> u64 fails { bcloud.app.Failure } {
+    let .Some(v) = args.get_view(name) else { return fallback }
+    v.as_u64() ?? fail wrong("an argument has the wrong type")
+}
+
+priv fn known_args(args: std.json.Value, names: [str]) fails { bcloud.app.Failure } {
+    if args.is_null() { return }
+    let .Object { keys, .. } = args else { fail wrong("the arguments are not an object") }
+    for i in 0..keys.len() {
+        if !bcloud.names.one_of(keys[i], names) { fail wrong("an argument that this tool does not know") }
+        for j in 0..i { if keys[j] == keys[i] { fail wrong("an argument that stands there twice") } }
+    }
+}
+
+priv fn call(s: bcloud.app.Settings, name: str, args: std.json.Value) -> bcloud.app.Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { bcloud.app.Failure } {
+    match name {
+        "bcloud_env_audit" => {
+            known_args(args, ["file", "require", "example"])?
+            let wanted: Vec<str> = []
+            if args.get_view("require") is .Some(list) {
+                if !list.is_array() { fail wrong("an argument has the wrong type") }
+                for i in 0..list.len() { if list.at_view(i) is .Some(x) { wanted.push(x.as_str() ?? fail wrong("an argument has the wrong type")) } }
+            }
+            bcloud.app.env_audit(s, text_arg(args, "file")?, wanted, text_arg(args, "example")?)?
+        }
+        "bcloud_pg_query" => {
+            known_args(args, ["sql", "max_rows", "url_env", "env_file", "key"])?
+            let c = bcloud.app.PgCall { url_env: text_arg(args, "url_env")?, env_file: text_arg(args, "env_file")?, key: text_arg(args, "key")?, max_rows: number_arg(args, "max_rows", 100)? }
+            bcloud.app.pg_query(s, text_arg(args, "sql")?, c)?
+        }
+        "bcloud_pg_schema" => {
+            known_args(args, ["table", "url_env", "env_file", "key"])?
+            let c = bcloud.app.PgCall { url_env: text_arg(args, "url_env")?, env_file: text_arg(args, "env_file")?, key: text_arg(args, "key")? }
+            bcloud.app.pg_schema(s, text_arg(args, "table")?, c)?
+        }
+        "bcloud_docker_ps" => {
+            known_args(args, ["all"])?
+            let all_ = if args.get_view("all") is .Some(v) { v.as_bool() ?? fail wrong("an argument has the wrong type") } else { false }
+            bcloud.app.docker_ps(s, all_)?
+        }
+        "bcloud_docker_logs" => { known_args(args, ["container", "tail"])?; bcloud.app.docker_logs(s, text_arg(args, "container")?, number_arg(args, "tail", 200)?)? }
+        "bcloud_bicep_audit" => { known_args(args, ["dir"])?; let dir = text_arg(args, "dir")?; bcloud.app.bicep_audit(s, if dir == "" { "." } else { dir })? }
+        _ => fail wrong("no such tool"),
+    }
+}
+
+/// Answers one line; `.None` for a notification.
+pub fn handle(s: bcloud.app.Settings, line: str) -> Option<str> needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } {
+    let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => return .Some(problem("null", -32700, "that is not JSON")) }
+    if !v.is_object() { return .Some(problem("null", -32600, "that is not one JSON-RPC request")) }
+    let id: str = ""
+    if v.get_view("id") is .Some(x) { id = if x.is_number() || x.is_str() { x.encode() } else { "null" } }
+    if id.len() > 200 { id = "null" }
+    let method = if v.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    let version = if v.get_view("jsonrpc") is .Some(m) { m.as_str() ?? "" } else { "" }
+    if method == "" || version != "2.0" { return .Some(problem(if id == "" { "null" } else { id }, -32600, "that is not a JSON-RPC 2.0 request")) }
+    if id == "" { return .None }
+    let params = if v.get_view("params") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
+    let out = match method {
+        "initialize" => {
+            let asked = if params.get_view("protocolVersion") is .Some(p) { p.as_str() ?? "" } else { "" }
+            let speak = if bcloud.names.one_of(asked, VERSIONS) { asked } else { VERSIONS[0].clone() }
+            reply(id, "{\"protocolVersion\":\"$speak\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bcloud\",\"version\":\"${bcloud.app.VERSION}\"}}")
+        }
+        "ping" => reply(id, "{}"),
+        "tools/list" => reply(id, "{\"tools\":[${tools()}]}"),
+        "tools/call" => {
+            let name = if params.get_view("name") is .Some(p) { p.as_str() ?? "" } else { "" }
+            let args = if params.get_view("arguments") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
+            // Off is no error: an agent goes on without the answer. It is never an answer without protection.
+            let (doc, bad) = if s.off { ("{\"ok\":true,\"disabled\":true}", false) } else {
+                try { (call(s, name, args)?.json.clone(), false) } catch { e => (bcloud.app.error_json(e), true) }
+            }
+            let clean = bcloud.clean.json(doc, bcloud.app.WITHHELD)
+            reply(id, "{\"content\":[{\"type\":\"text\",\"text\":${bcloud.clean.quote(clean)}}],\"isError\":$bad}")
+        }
+        _ => problem(id, -32601, "no such method"),
+    }
+    .Some(bcloud.clean.json(out, problem("null", -32603, "the answer held something that looks like a secret")))
+}
+
+/// Cuts a stream into lines without ever holding more than one of `MAX_LINE` bytes.
+pub struct Lines { priv buf: std.bytes.Bytes, priv dropping: bool }
+pub fn Lines.new() -> Lines { Lines { buf: std.bytes.Bytes.new(), dropping: false } }
+pub fn Lines.held(l: Lines) -> u64 { l.buf.len() }
+
+/// Takes a chunk. A finished line comes out as `.Some`, one that was too long as `.None`.
+pub fn Lines.feed(mut l: Lines, chunk: [u8]) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    let from: u64 = 0
+    while from < chunk.len() {
+        let end = std.bytes.find_byte(chunk, from, chunk.len(), '\n')
+        if !l.dropping {
+            if l.buf.len() + end - from > MAX_LINE { l.dropping = true; l.buf = std.bytes.Bytes.new() } else { l.buf.push_bytes(chunk[from..end]) }
+        }
+        if end == chunk.len() { break }
+        if l.dropping { out.push(.None) } else { out.push(.Some(std.text.from_utf8_lossy(l.buf.view_of()))) }
+        l.dropping = false
+        l.buf.clear()
+        from = end + 1
+    }
+    out
+}
+
+/// Answers until stdin ends.
+pub fn serve(s: bcloud.app.Settings) needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError } {
+    let lines = Lines.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let got = std.sys.Stdio.read_in_max(mut chunk, 65_536)?
+        let done = if got == 0 { lines.feed(b"\n") } else { lines.feed(chunk.view_of()) }
+        for line in done {
+            let answer: Option<str> = .None
+            if line is .Some(text) { if text.trim() != "" { answer = handle(s, text) } } else { answer = .Some(problem("null", -32600, "a message over 1 MiB")) }
+            if answer is .Some(a) { std.sys.Stdio.write_out_no_sigpipe("$a\n")? }
+        }
+        if got == 0 { return }
+    }
+}

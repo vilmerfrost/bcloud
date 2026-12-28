@@ -1,0 +1,42 @@
+namespace bcloud.env
+
+priv fn names_of(r: Report) -> str { std.text.join([k.name.clone() for k in r.keys], " ") }
+
+test "env: keys, never pieces of values" {
+    let text = "# note\nexport DB_PASSWORD=hunter22\nEMPTY=\nURL=\"postgres://u:p@h/d\"\nKEY=-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nAbCdEf12=\nx7QaB==\n-----END PRIVATE KEY-----\nQUOTED=\"-----BEGIN RSA PRIVATE KEY-----\nMIIabc=\nFAKE_KEY=x\n-----END RSA PRIVATE KEY-----\"\nLAST=1\nLONG=a\\\n  tail=b\nlog.level=info\n"
+    let r = parse_env(text)
+    std.test.assert_eq("names", names_of(r), "DB_PASSWORD EMPTY URL KEY QUOTED LAST LONG log.level")
+    assert r.keys[0].sensitive && r.keys[0].line == 2 && r.keys[1].empty && !r.keys[0].empty && r.key_blocks == 2 && !r.open_quote
+}
+
+test "env: the tail of a key without its beginning" {
+    for tail in ["MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\nQ29udGludWVk=\nABCD==\nAB=\n-----END PRIVATE KEY-----", "x7QaB==", "Zk3fQ9xLm2Vb7Tn4Rw8Y=", "Zk3fQ9xLm2Vb7Tn4Rw8Y=abc", "x7QaB="] {
+        std.test.assert_eq(tail, names_of(parse_env(tail)), "")
+    }
+}
+
+test "env: yaml and json" {
+    let y = parse_yaml("services:\n  db:\n    environment:\n      POSTGRES_PASSWORD: hunter22\n      - name: x\n    cert: |\n      MIIabc: def\n      more\n    key: \"-----BEGIN PRIVATE KEY-----\n      AAA: b\n      -----END PRIVATE KEY-----\"\n    port: 5432\n    url: http://x:1\n")
+    std.test.assert_eq("yaml", names_of(y), "services db environment POSTGRES_PASSWORD name cert key port url")
+    let j = parse("a.json", "{\"db\":{\"password\":\"hunter22\",\"port\":1},\"list\":[{\"id\":2}]}")?
+    std.test.assert_eq("json", names_of(j), "db db.password db.port list list.id")
+}
+
+test "env: files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcloud-env-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("root")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/.env", "A=1\nA=2\nB=\n")?
+        std.sys.write_text("$root/.env.example", "A=\nB=\nC=\n")?
+        std.sys.write_text(tmp.join("outside.env")?, "S=1\n")?
+        std.sys.Fs.symlink("../outside.env", "$root/link.env")?
+        std.sys.Fs.symlink(".env", "$root/notes.txt")?
+        let r = audit(root, "./.env", ["D"], ".env.example")?
+        assert r.doubled == ["A"] && r.missing == ["D", "B", "C"]
+        for bad in ["link.env", "notes.txt", "../outside.env", "/etc/passwd", "none.env", ""] {
+            assert try { let _ = read(root, bad)?; false } catch { AuditError { .. } => true }
+        }
+    }
+}

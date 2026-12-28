@@ -1,0 +1,331 @@
+namespace bcloud.docker
+
+// Looks at the containers of the Docker daemon on this machine. It speaks to the daemon's socket itself and starts no
+// `docker` program: there is no command line that a container name could add an option to, and no Docker context
+// that could lead to another machine. Of what the daemon knows, only the fields named here come out.
+
+pub struct DockerError { pub code: str, pub why: str }
+
+@derive(Eq)
+pub enum Endpoint { Socket { path: str }, Tcp { host: str, port: u16 } }
+
+const API: str = "/v1.41"
+const MAX_REPLY: u64 = 8_388_608
+const LIMIT_SECONDS: i64 = 20
+const MAX_TAIL: u64 = 2000
+
+priv fn refused(why: str) -> DockerError { DockerError { code: "docker_host_refused", why: why.clone() } }
+priv fn broken() -> DockerError { DockerError { code: "docker", why: "the Docker daemon gave an answer that makes no sense" } }
+
+/// Where to connect. `host` is `DOCKER_HOST`, `home` the home folder. The host is never repeated in an error.
+pub fn endpoint(host: str, home: str, allowed: Vec<str>) -> Vec<Endpoint> fails { DockerError } {
+    let h = host.trim()
+    if h == "" {
+        let out: Vec<Endpoint> = [.Socket { path: "/var/run/docker.sock" }]
+        if home.starts_with("/") { out.push(.Socket { path: "$home/.docker/run/docker.sock" }) }
+        return out
+    }
+    if h.starts_with("unix://") {
+        let path = h[7..].clone()
+        if !path.starts_with("/") || path.contains("/../") { fail refused("DOCKER_HOST names a socket without its full path") }
+        return [.Socket { path }]
+    }
+    if !h.starts_with("tcp://") { fail refused("DOCKER_HOST has to be a unix:// socket on this machine; ssh:// and others are not supported") }
+    let rest = h[6..].clone()
+    let colon: Option<u64> = .None
+    for i in 0..rest.len() { if rest.byte(i) == ':' { colon = .Some(i) } }
+    let .Some(at) = colon else { fail refused("DOCKER_HOST has no port") }
+    let name = rest[0..at].clone().replace("[", "").replace("]", "")
+    let port = std.num.parse_u64(rest[at + 1..].clone()) ?? 0
+    if port == 0 || port > 65535 { fail refused("DOCKER_HOST has no port") }
+    if !bcloud.pg.is_loopback(name) && !allowed.contains(rest) { fail refused("DOCKER_HOST is not on this machine; name it as host:port in allowed_docker_hosts in bcloud.toml to allow it") }
+    [.Tcp { host: name, port: port.to_u16() }]
+}
+
+/// A container name or id, and nothing that could be an option, a path or a query.
+pub fn check_container(name: str) fails { DockerError } {
+    let good = name.len() > 0 && name.len() <= 128 && std.text.is_ascii_alnum(name.byte(0))
+    for i in 0..name.len() { let b = name.byte(i); if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != '-' { good = false } }
+    if !good { fail DockerError { code: "bad_argument", why: "that is not a container name" } }
+}
+
+// ---- HTTP
+
+priv fn dial(at: Endpoint) -> std.os.Fd needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    match at {
+        .Socket { path } => std.sys.Unix.connect(path)?,
+        .Tcp { host, port } => {
+            let to = if bcloud.names.lower(host) == "localhost" { std.sys.SocketAddr.localhost(port) } else {
+                std.sys.SocketAddr.parse_ip(host, port) catch { std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: "" } }
+            }
+            std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+        }
+    }
+}
+
+/// The body of an answer sent in chunks.
+priv fn unchunk(raw: [u8]) -> Vec<u8> fails { DockerError } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find(raw, at, raw.len(), "\r\n")
+        if end == raw.len() || end == at || end - at > 8 { fail broken() }
+        let size: u64 = 0
+        for i in at..end {
+            let .Some(d) = std.enc.hex_nibble(raw[i]) else { fail broken() }
+            size = size * 16 + d.to_u64()
+        }
+        at = end + 2
+        if size == 0 { break }
+        if size > raw.len() - at { fail broken() }
+        out.push_bytes(raw[at..at + size])
+        at += size + 2
+        if at > raw.len() { fail broken() }
+    }
+    out.into_vec()
+}
+
+priv fn get_now(ends: Vec<Endpoint>, path: str) -> Vec<u8> needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
+    let rx = std.bytes.Bytes.new()
+    let linked = false
+    for e in ends {
+        let fd = match try dial(e) { .Ok(fd) => move fd, .Err(_) => { continue } }
+        defer std.sys.Net.close_quiet(move fd)
+        linked = true
+        try {
+            std.sys.Net.send(fd, "GET $API$path HTTP/1.1\r\nHost: docker\r\nUser-Agent: bcloud\r\nAccept: */*\r\nConnection: close\r\n\r\n")?
+            while std.sys.Net.recv_upto(fd, mut rx, 65_536)? > 0 {
+                if rx.len() > MAX_REPLY { fail DockerError { code: "too_large", why: "the Docker daemon sent more than 8 MiB; ask for less" } }
+            }
+        } catch { std.sys.IoError { .. } => fail DockerError { code: "docker", why: "the connection to the Docker daemon broke" }, _ => ? }
+        break
+    }
+    if !linked { fail DockerError { code: "docker", why: "no Docker daemon answers on this machine" } }
+    let raw = rx.view_of()
+    let split = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
+    if split == raw.len() || raw.len() < 12 { fail broken() }
+    let head = bcloud.names.lower(std.text.from_utf8_lossy(raw[0..split]))
+    let status = std.num.parse_u64(head[9..head.floor_char_boundary(12)].clone()) ?? 0
+    if status == 404 { fail DockerError { code: "docker", why: "there is no such container" } }
+    if status != 200 { fail DockerError { code: "docker", why: "the Docker daemon answered with status $status" } }
+    let body = raw[split + 4..]
+    if head.contains("transfer-encoding: chunked") { unchunk(body)? } else { body.to_vec() }
+}
+
+priv fn get(ends: Vec<Endpoint>, path: str) -> Vec<u8> needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
+    try { with_timeout(std.time.seconds(LIMIT_SECONDS)) { get_now(ends, path)? } } catch {
+        std.tasks.Timeout { .. } => fail DockerError { code: "timeout", why: "the Docker daemon did not answer in time" },
+        _ => ?,
+    }
+}
+
+priv fn get_json(ends: Vec<Endpoint>, path: str) -> std.json.Value needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
+    let body = get(ends, path)?
+    std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail broken() }
+}
+
+// ---- What comes out
+
+/// The value at a path of keys, or null.
+priv fn dig(v: std.json.Value, path: [str]) -> std.json.Value {
+    let cur = v.clone()
+    for key in path {
+        let next = std.json.Value.Null
+        if cur.get_view(key) is .Some(x) { next = x.to_owned() }
+        cur = next
+    }
+    cur
+}
+
+/// The text at a path of keys, cleaned; empty when there is none.
+priv fn text_of(v: std.json.Value, path: [str]) -> str {
+    let cur = dig(v, path)
+    if cur.as_str() is .Some(s) { return bcloud.clean.one_line(bcloud.clean.text(s)) }
+    if cur.as_bool() is .Some(b) { return "$b" }
+    if cur.as_i64() is .Some(n) { return "$n" }
+    ""
+}
+
+priv fn name_of(s: str) -> str { if s.starts_with("/") { s[1..].clone() } else { s.clone() } }
+
+pub struct Container { pub id: str, pub name: str, pub image: str, pub state: str, pub status: str, pub ports: Vec<str> }
+
+pub fn ps(ends: Vec<Endpoint>, all_: bool) -> Vec<Container> needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
+    let list = get_json(ends, "/containers/json?all=${if all_ { "1" } else { "0" }}")?
+    if !list.is_array() { fail broken() }
+    let out: Vec<Container> = []
+    for i in 0..list.len() {
+        let .Some(c) = list.at_view(i) else { continue }
+        let name: str = ""
+        if c.get_view("Names") is .Some(ns) && ns.at_view(0) is .Some(n) { name = name_of(bcloud.clean.text(n.as_str() ?? "")) }
+        let ports: Vec<str> = []
+        if c.get_view("Ports") is .Some(ps) { for k in 0..ps.len() {
+            let .Some(p) = ps.at_view(k) else { continue }
+            let outer = text_of(p, ["PublicPort"])
+            let inner = "${text_of(p, ["PrivatePort"])}/${text_of(p, ["Type"])}"
+            ports.push(if outer == "" { inner } else { "${text_of(p, ["IP"])}:$outer->$inner" })
+        } }
+        let id = text_of(c, ["Id"])
+        out.push(Container { id: id[0..id.floor_char_boundary(12)].clone(), name, image: text_of(c, ["Image"]), state: text_of(c, ["State"]), status: text_of(c, ["Status"]), ports })
+    }
+    out
+}
+
+pub struct Details {
+    pub name: str, pub image: str, pub state: str, pub started: str, pub restarts: str, pub user: str, pub network: str,
+    pub privileged: bool, pub read_only: bool, pub tty: bool,
+    /// Names of the environment. The values stay in the daemon.
+    pub env_keys: Vec<str>, pub unclear_env: u64,
+    /// `type:destination:rw`.
+    pub mounts: Vec<str>,
+    pub ports: Vec<str>,
+}
+
+priv fn strings(v: std.json.Value, path: [str]) -> Vec<str> {
+    let cur = dig(v, path)
+    let out: Vec<str> = []
+    if cur.is_array() { for i in 0..cur.len() { if cur.at_view(i) is .Some(x) { out.push(x.as_str() ?? "") } } }
+    out
+}
+
+pub fn inspect(ends: Vec<Endpoint>, container: str) -> Details needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
+    check_container(container)?
+    let v = get_json(ends, "/containers/$container/json")?
+    let d = Details {
+        name: name_of(text_of(v, ["Name"])), image: text_of(v, ["Config", "Image"]), state: text_of(v, ["State", "Status"]), started: text_of(v, ["State", "StartedAt"]),
+        restarts: text_of(v, ["RestartCount"]), user: text_of(v, ["Config", "User"]), network: text_of(v, ["HostConfig", "NetworkMode"]),
+        privileged: text_of(v, ["HostConfig", "Privileged"]) == "true", read_only: text_of(v, ["HostConfig", "ReadonlyRootfs"]) == "true", tty: text_of(v, ["Config", "Tty"]) == "true",
+        env_keys: [], unclear_env: 0, mounts: [], ports: [],
+    }
+    for e in strings(v, ["Config", "Env"]) {
+        let name = e[0..std.text.find_byte_in(e, 0, e.len(), '=')].clone()
+        if bcloud.env.is_key_name(name) { d.env_keys.push(name) } else { d.unclear_env += 1 }
+    }
+    if v.get_view("Mounts") is .Some(ms) { for i in 0..ms.len() { if ms.at_view(i) is .Some(m) {
+        d.mounts.push("${text_of(m, ["Type"])}:${text_of(m, ["Destination"])}:${if text_of(m, ["RW"]) == "true" { "rw" } else { "ro" }}")
+    } } }
+    if v.get_view("NetworkSettings") is .Some(net) && net.get_view("Ports") is .Some(ports) && ports is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let inner = keys[i].clone()
+            if ports.get_view(inner) is .Some(list) && list.is_array() && list.len() > 0 {
+                for k in 0..list.len() { if list.at_view(k) is .Some(p) { d.ports.push("${text_of(p, ["HostIp"])}:${text_of(p, ["HostPort"])}->${bcloud.clean.one_line(inner)}") } }
+            } else { d.ports.push(bcloud.clean.one_line(inner)) }
+        }
+    }
+    d
+}
+
+/// The password in `scheme://user:password@host`, as it stands and decoded.
+priv fn url_passwords(s: str, mut out: Vec<str>) {
+    let start = s.find("://") catch { NotFound { .. } => return }
+    let rest = s[start + 3..].clone()
+    let last: Option<u64> = .None
+    for i in 0..rest.len() { if rest.byte(i) == '@' { last = .Some(i) } }
+    let .Some(end) = last else { return }
+    let at = std.text.find_byte_in(rest, 0, end, ':')
+    if at >= end { return }
+    let raw = rest[at + 1..end].clone()
+    if (try std.enc.percent_decode_bytes(std.bytes.of_str(raw))) is .Ok(plain) { out.push(std.text.from_utf8_lossy(plain)) }
+    out.push(raw)
+}
+
+/// What the container was given as secrets: environment values and command arguments under a secret name, and passwords
+/// in URLs. They are looked for in its log word by word, so a log line without any telling name is clean too.
+priv fn known_secrets(v: std.json.Value) -> Vec<str> {
+    let found: Vec<str> = []
+    let pairs = strings(v, ["Config", "Env"])
+    let args = strings(v, ["Config", "Entrypoint"])
+    for a in strings(v, ["Config", "Cmd"]) { args.push(a.clone()) }
+    for i in 0..args.len() {
+        let bare = args[i].clone()
+        while bare.starts_with("-") { bare = bare[1..].clone() }
+        if bare.contains("=") { pairs.push(bare) } else if i + 1 < args.len() && args[i].starts_with("-") { pairs.push("$bare=${args[i + 1]}") }
+    }
+    for p in pairs {
+        let eq = std.text.find_byte_in(p, 0, p.len(), '=')
+        if eq == p.len() { continue }
+        let value = p[eq + 1..].clone()
+        url_passwords(value, mut found)
+        if bcloud.names.is_sensitive(p[0..eq].clone(), []) { found.push(value) }
+    }
+    let out: Vec<str> = []
+    for s in found {
+        if s.len() < 4 { continue }
+        out.push(std.enc.base64_str(std.bytes.of_str(s), std.enc.Base64.Standard).replace("=", ""))
+        for line in s.split("\n") { if line.trim().len() >= 4 { out.push(line.trim()) } }
+        out.push(s.clone())
+    }
+    out
+}
+
+/// Takes the 8-byte headers out that part stdout from stderr.
+priv fn demux(raw: [u8]) -> Vec<u8> fails { DockerError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let r = std.bytes.Reader.new(raw)
+    while r.remaining() > 0 {
+        let stream = r.u8() ?? 9
+        if stream > 2 || r.skip(3) is .None { fail broken() }
+        let .Some(size) = r.u32_be() else { fail broken() }
+        let .Some(part) = r.take(size.to_u64()) else { fail broken() }
+        out.push_bytes(part)
+    }
+    out.into_vec()
+}
+
+/// Without terminal codes: one in the middle of a password would hide it from the redactor.
+priv fn plain(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        i += 1
+        if b == 27 {
+            if i < raw.len() && raw[i] == '[' {
+                i += 1
+                while i < raw.len() && (raw[i] < 0x40 || raw[i] > 0x7e) { i += 1 }
+                i += 1
+            } else if i < raw.len() && raw[i] == ']' {
+                while i < raw.len() && raw[i] != 7 && raw[i] != 27 { i += 1 }
+                if i < raw.len() && raw[i] == 7 { i += 1 }
+            }
+            continue
+        }
+        if b == '\r' { if i < raw.len() && raw[i] != '\n' { out.push_byte('\n') } }
+        else if b == '\n' || b == '\t' || (b >= ' ' && b != 127) { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn logs(ends: Vec<Endpoint>, container: str, tail: u64) -> str needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
+    check_container(container)?
+    let v = get_json(ends, "/containers/$container/json")?
+    let raw = get(ends, "/containers/$container/logs?stdout=1&stderr=1&tail=${std.num.clamp(tail, 1, MAX_TAIL)}")?
+    let bytes = if text_of(v, ["Config", "Tty"]) == "true" { raw } else { demux(raw)? }
+    bcloud.clean.mask_random(bcloud.clean.text(bcloud.clean.mask_known(plain(bytes), known_secrets(v))), true)
+}
+
+test "docker: which daemon" {
+    assert endpoint("", "/h", [])?.len() == 2
+    assert endpoint("unix:///run/d.sock", "", [])? == [Endpoint.Socket { path: "/run/d.sock" }]
+    assert endpoint("tcp://127.0.0.1:2375", "", [])? == [Endpoint.Tcp { host: "127.0.0.1", port: 2375 }]
+    assert endpoint("tcp://198.51.100.10:2375", "", ["198.51.100.10:2375"])?.len() == 1
+    for bad in ["tcp://198.51.100.10:2375", "ssh://user@198.51.100.10", "tcp://127.0.0.1.example.com:1", "tcp://127.0.0.1", "npipe://x", "unix://x", "http://127.0.0.1:1", "tcp://127.0.0.1:2375@198.51.100.10:2375"] {
+        let why = try { let _ = endpoint(bad, "", [])?; "" } catch { e => "${e.code} ${e.why}" }
+        assert why != "" && !why.contains("198.51")
+    }
+}
+
+test "docker: names" {
+    for good in ["db", "my_app-1.x", "22ecc34fa143"] { check_container(good)? }
+    for bad in ["", "-f", "--privileged", "--privileged x", "a b", "a/b", "a?b", "../x", "a%2f", "a\n", "é"] {
+        assert try { check_container(bad)?; false } catch { DockerError { .. } => true }
+    }
+}
+
+test "docker: chunks, streams and terminal codes" {
+    assert std.text.from_utf8_lossy(unchunk("4\r\nabcd\r\n2\r\nef\r\n0\r\n\r\n")?) == "abcdef"
+    for bad in ["", "zz\r\n", "ffffffff\r\nx", "5\r\nabc"] { assert try { let _ = unchunk(bad)?; false } catch { DockerError { .. } => true } }
+    assert std.text.from_utf8_lossy(demux("\x01\0\0\0\0\0\0\x02hi\x02\0\0\0\0\0\0\x01!")?) == "hi!"
+    assert try { let _ = demux(b"\x01\0\0\0\xff\xff\xff\xffhi")?; false } catch { DockerError { .. } => true }
+    assert plain("pass\x1b[31mword=\x1b[0mx\r\n\x1b]0;t\x07y") == "password=x\ny"
+}
