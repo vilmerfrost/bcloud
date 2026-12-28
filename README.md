@@ -108,6 +108,6 @@ bsynth scan --repo . --json
 ```
 
 [bsafe](vendor/bsafe) is linked as a workspace member, an exact copy of its commit
-`10988f99c004e7c8da0618a0b8f459b707205534`. See [AGENTS.md](AGENTS.md) for how to prove that.
+`bd21c96f58007b7b8d8dda26775241bd849f531b`. See [AGENTS.md](AGENTS.md) for how to prove that.
 
 MIT license.
