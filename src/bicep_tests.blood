@@ -39,7 +39,7 @@ resource old 'Microsoft.KeyVault/vaults@2023-01-01' existing = {
   name: 'kv'
 }
 resource rule 'Microsoft.Network/networkSecurityGroups/securityRules@2023-01-01' = {
-  properties: { sourceAddressPrefix: '*', description: '''
+  properties: { access: 'Allow', direction: 'Inbound', sourceAddressPrefix: '*', description: '''
 adminPassword: 'x'
 ''' }
 }
@@ -51,7 +51,7 @@ test "bicep: findings and inventory" {
     let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
     scan_text("main.bicep", SAMPLE, mut r)
     let got = std.text.join(["${f.rule}@${f.line}:${f.name}" for f in r.findings], " ")
-    std.test.assert_eq("findings", got, "hardcoded-secret@4:adminPassword param-not-secure@5:dbPassword hardcoded-secret@10:conn public-blob-access@14:allowBlobPublicAccess old-tls@15:minimumTlsVersion public-network-access@16:publicNetworkAccess https-not-stated@11:st https-not-enforced@22:httpsOnly hardcoded-secret@26:value open-to-internet@40:sourceAddressPrefix hardcoded-secret@40:description secret-in-output@44:key")
+    std.test.assert_eq("findings", got, "hardcoded-secret@4:adminPassword param-not-secure@5:dbPassword hardcoded-secret@10:conn public-blob-access@14:allowBlobPublicAccess old-tls@15:minimumTlsVersion public-network-access@16:publicNetworkAccess https-not-stated@11:st https-not-enforced@22:httpsOnly hardcoded-secret@26:value hardcoded-secret@40:description open-to-internet@40:sourceAddressPrefix secret-in-output@44:key")
     assert r.resources.len() == 4 && r.resources[2].existing && r.resources[0].kind == "Microsoft.Storage/storageAccounts"
     assert !got.contains("hunter22")
 }
@@ -61,5 +61,99 @@ test "bicep: any cut of a file ends" {
         let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
         scan_text("x", SAMPLE[0..n].clone(), mut r)
         assert r.resources.len() <= 4
+    }
+}
+
+priv fn found(text: str) -> str {
+    let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
+    scan_text("main.bicep", text, mut r)
+    std.text.join(["${f.rule}@${f.line}:${f.name}" for f in r.findings], " ")
+}
+
+/// A security rule with its source on line 3.
+priv fn rule(access: str, direction: str, source: str) -> str {
+    "resource r 'Microsoft.Network/networkSecurityGroups/securityRules@2023-01-01' = {\n  properties: {\n    $source\n    access: '$access'\n    direction: '$direction'\n  }\n}\n"
+}
+
+test "bicep: only a rule that allows traffic in is open to the internet" {
+    for source in ["'*'", "'0.0.0.0/0'", "'Internet'", "'any'"] {
+        let line = "sourceAddressPrefix: $source"
+        std.test.assert_eq(source, found(rule("Allow", "Inbound", line)), "open-to-internet@3:sourceAddressPrefix")
+        std.test.assert_eq(source, found(rule("allow", "INBOUND", line)), "open-to-internet@3:sourceAddressPrefix")
+        std.test.assert_eq("Deny Inbound $source", found(rule("Deny", "Inbound", line)), "")
+        std.test.assert_eq("Allow Outbound $source", found(rule("Allow", "Outbound", line)), "")
+        std.test.assert_eq("deny outbound $source", found(rule("deny", "outbound", line)), "")
+    }
+    std.test.assert_eq("a private source", found(rule("Allow", "Inbound", "sourceAddressPrefix: '10.0.0.0/8'")), "")
+    // Rules in one list do not lend each other their access or direction, whatever the order of the properties.
+    let list = "var rules = [\n  { properties: { access: 'Deny', direction: 'Inbound', sourceAddressPrefix: '*' } }\n  { properties: { sourceAddressPrefix: '*', direction: 'Outbound', access: 'Allow' } }\n  { properties: { direction: 'Inbound', sourceAddressPrefix: '*', access: 'Allow' } }\n]\n"
+    std.test.assert_eq("a list", found(list), "open-to-internet@4:sourceAddressPrefix")
+}
+
+test "bicep: a list of sources" {
+    for source in ["['*']", "['0.0.0.0/0']", "['Internet']", "[ '10.0.0.0/8', '*' ]", "[\n      ips[0]\n      '10.0.0.0/8'\n      '*'\n    ]"] {
+        let line = "sourceAddressPrefixes: $source"
+        std.test.assert_eq(source, found(rule("Allow", "Inbound", line)), "open-to-internet@3:sourceAddressPrefixes")
+        std.test.assert_eq("Deny Inbound $source", found(rule("Deny", "Inbound", line)), "")
+        std.test.assert_eq("Allow Outbound $source", found(rule("Allow", "Outbound", line)), "")
+    }
+    for source in ["[]", "['10.0.0.0/8', '192.0.2.0/24']", "prefixes"] { std.test.assert_eq(source, found(rule("Allow", "Inbound", "sourceAddressPrefixes: $source")), "") }
+}
+
+const LISTED: [str; 11] = [
+    r#"'AccountName=x;AccountKey=${st.listKeys().keys[0].value}'"#,
+    r#"'${st.name}:${st.listSecrets().primary}'"#,
+    r#"'${acr.listCredentials().passwords[0].value}'"#,
+    r#"'${listKeys(st.id, '2023-01-01').keys[0].value}'"#,
+    r#"'a${toUpper('b${st.listKeys().keys[0].value}')}'"#,
+    r#"'${replace('\'}', '}', '')}${st.listKeys().keys[0].value}'"#,
+    r#"'${{ a: 1 }.a}${st.listKeys().keys[0].value}'"#,
+    r#"$'''
+key=${st.listKeys().keys[0].value}
+'''"#,
+    r#"$$'''
+${no} $${st.listKeys().keys[0].value}
+'''"#,
+    r#"{
+  name: st.name
+  conn: 'AccountKey=${st.listKeys().keys[0].value}'
+}"#,
+    "st.listKeys().keys[0].value",
+]
+
+test "bicep: an output that asks Azure for a secret" {
+    for value in LISTED {
+        std.test.assert_eq(value, found("output conn object = $value\noutput last string = 'x'\n"), "secret-in-output@1:conn")
+        std.test.assert_eq(value, found("@secure()\noutput conn object = $value\n"), "")
+    }
+    for value in [r#"'${st.name}.example.com'"#, r#"'listKeys(${st.name})'"#, r#"'${a.list}${(b)}'"#, r#"'''${st.listKeys()}'''"#, r#"'\${st.listKeys()}'"#, r#"'x' // ${st.listKeys()}"#] {
+        std.test.assert_eq(value, found("output conn string = $value\n"), "")
+    }
+}
+
+test "bicep: a secret in a text with an expression" {
+    for value in [
+        r#"'Server=${host};Password=hunter22;'"#, r#"'AccountKey=hunter22;Name=${name}'"#, r#"'postgres://u:hunter22@${host}/d'"#, r#"'https://${st.name}.example.com/c?sig=hunter22'"#,
+        r#"'${empty(x) ? 'Password=hunter22' : x}'"#, r#"'a${concat('b${'pwd=hunter22'}')}'"#,
+    ] {
+        for start in ["var c =", "param c string =", "output c string ="] {
+            let got = found("$start $value\n")
+            assert got.starts_with("hardcoded-secret@1:") && !got.contains(" ") && !got.contains("hunter22")
+        }
+        std.test.assert_eq(value, found("var x = {\n  c: $value\n  d: [\n    $value\n  ]\n}\n"), "hardcoded-secret@2:c hardcoded-secret@4:(value)")
+    }
+    // Here the secret comes from somewhere else, and nothing of it is written into the file.
+    for value in [
+        r#"'Server=${host};Password=${password};'"#, r#"'AccountName=${st.name};AccountKey=${key};EndpointSuffix=${suffix}'"#, r#"'postgres://u:${password}@${host}/d'"#, r#"'https://${host}/c?sig=${sas}'"#,
+        r#"'Bearer ${token}'"#, r#"'{"password": "${password}"}'"#, r#"'token: ${token}'"#, r#"'${a}-${b}'"#, r#"'Endpoint=sb://${ns}/;SharedAccessKeyName=Root;SharedAccessKey=${key}'"#,
+        r#"'@Microsoft.KeyVault(SecretUri=${uri})'"#,
+    ] { std.test.assert_eq(value, found("var c = $value\n"), "") }
+}
+
+test "bicep: deep and long input ends" {
+    for part in [r#"'${"#, "$$", "'''", "sourceAddressPrefixes: [", "output a = {\n", "{", "}", "'", r#"$'''${"#] {
+        let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
+        scan_text("x", part.repeat(20_000), mut r)
+        assert r.resources.len() == 0
     }
 }

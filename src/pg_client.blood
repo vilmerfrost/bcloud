@@ -362,16 +362,17 @@ priv fn run_plan(fd: std.os.Fd, mut s: Session, plan: bcloud.sql.Plan, max_rows:
     present(plan, s.extra, move columns, list, move reply)?
 }
 
-priv fn address(dsn: Dsn) -> std.sys.SocketAddr needs { std.sys.Dns } fails { PgError } {
-    if bcloud.names.lower(dsn.host) == "localhost" { return std.sys.SocketAddr.localhost(dsn.port) }
-    match try std.sys.SocketAddr.parse_ip(dsn.host, dsn.port) { .Ok(a) => { return a }, .Err(_) => () }
-    let found = std.sys.Dns.resolve(dsn.host) catch { _ => fail PgError { code: "connection", why: "the database host has no address" } }
-    if found.len() == 0 { fail PgError { code: "connection", why: "the database host has no address" } }
-    std.sys.SocketAddr.parse_ip(found[0], dsn.port) catch { std.Malformed { .. } => fail PgError { code: "connection", why: "the database host has no address" } }
+/// The address of a host by name or number, for the Docker client too. `localhost` never leaves this machine.
+pub fn address(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if bcloud.names.lower(host) == "localhost" { return .Some(std.sys.SocketAddr.localhost(port)) }
+    match try std.sys.SocketAddr.parse_ip(host, port) { .Ok(a) => { return .Some(a) }, .Err(_) => () }
+    let .Ok(found) = try std.sys.Dns.resolve(host) else { return .None }
+    if found.len() == 0 { return .None }
+    match try std.sys.SocketAddr.parse_ip(found[0], port) { .Ok(a) => .Some(a), .Err(_) => .None }
 }
 
 priv fn connect(dsn: Dsn) -> std.os.Fd needs { std.sys.Dns, std.sys.Net } fails { PgError } {
-    let to = address(dsn)?
+    let .Some(to) = address(dsn.host, dsn.port) else { fail PgError { code: "connection", why: "the database host has no address" } }
     std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch { std.sys.IoError { .. } => fail PgError { code: "connection", why: "no database answers there" } }
 }
 

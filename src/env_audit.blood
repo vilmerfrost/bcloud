@@ -70,13 +70,13 @@ priv fn quote_of(value: str) -> str {
     ""
 }
 
-/// `KEY=value` lines, with `export`, sections, quotes over many lines and private keys without quotes.
+/// `KEY=value` lines, with `export`, sections, quotes over many lines and private keys without quotes. A backslash at the end of a
+/// line belongs to the value: `WINDIR=C:\demo\` does not go on in the next line, which may be a key of its own.
 pub fn parse_env(text: str) -> Report {
     let out = Report { format: "env", keys: [], unclear: 0, key_blocks: 0, open_quote: false }
     let quote: str = ""
     let pem = false
     let blob = false
-    let joined = false
     let number: u64 = 0
     for raw in text.split("\n") {
         number += 1
@@ -89,7 +89,6 @@ pub fn parse_env(text: str) -> Report {
             if line.contains("-----END") { pem = false }
             continue
         }
-        if joined { joined = line.ends_with("\\"); continue }
         if line.len() == 0 || line.starts_with("#") || line.starts_with(";") || (line.starts_with("[") && line.ends_with("]")) { blob = false; continue }
         if line.starts_with("-----BEGIN") { out.key_blocks += 1; pem = !line.contains("-----END"); continue }
         let body = if line.starts_with("export ") { line[7..].trim() } else { line.clone() }
@@ -109,10 +108,7 @@ pub fn parse_env(text: str) -> Report {
         let mark = quote_of(value)
         if mark != "" {
             if closing(value, mark.len(), mark) is .Some(end) { value = value[mark.len()..end].clone() } else { quote = mark.clone(); value = "(many lines)" }
-        } else {
-            if value.contains("-----BEGIN") { pem = !value.contains("-----END") }
-            joined = value.ends_with("\\")
-        }
+        } else if value.contains("-----BEGIN") { pem = !value.contains("-----END") }
         out.keys.push(new_key(name, number, value))
     }
     out.open_quote = quote != ""

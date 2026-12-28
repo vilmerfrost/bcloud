@@ -268,3 +268,10 @@ pub fn touched(listener: std.os.Fd) -> bool needs { std.sys.Net } {
     let rx = std.bytes.Bytes.new()
     (std.sys.Net.recv(fd, mut rx) ?? 0) > 0
 }
+
+/// A DNS that knows one name, which leads to this machine.
+pub layer Names: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if host == "build.example.com" { ["127.0.0.1"] } else { fail std.sys.DnsError.NotFound { host: host.clone() } }
+    }
+}

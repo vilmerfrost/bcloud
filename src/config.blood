@@ -5,7 +5,7 @@ namespace bcloud.config
 pub struct Config {
     /// Database hosts besides this machine, exactly as they stand in the connection URL.
     pub allowed_db_hosts: Vec<str> = [],
-    /// `host:port` of Docker daemons besides the local socket.
+    /// `host:port` of Docker daemons besides this machine. The host may be a DNS name.
     pub allowed_docker_hosts: Vec<str> = [],
     pub sensitive_columns: Vec<str> = [],
     pub required_env_keys: Vec<str> = [],

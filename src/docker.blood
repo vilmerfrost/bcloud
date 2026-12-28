@@ -1,6 +1,6 @@
 namespace bcloud.docker
 
-// Looks at the containers of the Docker daemon on this machine. It speaks to the daemon's socket itself and starts no
+// Looks at the containers of the Docker daemon on this machine, or of one that `bcloud.toml` allows. It speaks to it itself and starts no
 // `docker` program: there is no command line that a container name could add an option to, and no Docker context
 // that could lead to another machine. Of what the daemon knows, only the fields named here come out.
 
@@ -17,7 +17,8 @@ const MAX_TAIL: u64 = 2000
 priv fn refused(why: str) -> DockerError { DockerError { code: "docker_host_refused", why: why.clone() } }
 priv fn broken() -> DockerError { DockerError { code: "docker", why: "the Docker daemon gave an answer that makes no sense" } }
 
-/// Where to connect. `host` is `DOCKER_HOST`, `home` the home folder. The host is never repeated in an error.
+/// Where to connect. `host` is `DOCKER_HOST`, `home` the home folder. The host is never repeated in an error. A daemon on
+/// TCP is `host:port`, alone or behind `tcp://` or `http://`. Its name is looked up only after it was allowed.
 pub fn endpoint(host: str, home: str, allowed: Vec<str>) -> Vec<Endpoint> fails { DockerError } {
     let h = host.trim()
     if h == "" {
@@ -30,16 +31,29 @@ pub fn endpoint(host: str, home: str, allowed: Vec<str>) -> Vec<Endpoint> fails 
         if !path.starts_with("/") || path.contains("/../") { fail refused("DOCKER_HOST names a socket without its full path") }
         return [.Socket { path }]
     }
-    if !h.starts_with("tcp://") { fail refused("DOCKER_HOST has to be a unix:// socket on this machine; ssh:// and others are not supported") }
-    let rest = h[6..].clone()
+    let rest = if h.starts_with("tcp://") { h[6..].clone() } else if h.starts_with("http://") { h[7..].clone() } else { h.clone() }
+    if rest.contains("://") { fail refused("DOCKER_HOST has to be a unix:// socket or host:port; ssh://, https:// and others are not supported") }
+    if rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
     let colon: Option<u64> = .None
     for i in 0..rest.len() { if rest.byte(i) == ':' { colon = .Some(i) } }
     let .Some(at) = colon else { fail refused("DOCKER_HOST has no port") }
-    let name = rest[0..at].clone().replace("[", "").replace("]", "")
+    let name = rest[0..at].clone()
+    if name.starts_with("[") && name.ends_with("]") { name = name[1..name.len() - 1].clone() }
     let port = std.num.parse_u64(rest[at + 1..].clone()) ?? 0
     if port == 0 || port > 65535 { fail refused("DOCKER_HOST has no port") }
-    if !bcloud.pg.is_loopback(name) && !allowed.contains(rest) { fail refused("DOCKER_HOST is not on this machine; name it as host:port in allowed_docker_hosts in bcloud.toml to allow it") }
+    if !is_host(name) { fail refused("DOCKER_HOST has no host name that makes sense") }
+    let known = bcloud.pg.is_loopback(name)
+    for a in allowed { if bcloud.names.lower(a) == bcloud.names.lower(rest) { known = true } }
+    if !known { fail refused("DOCKER_HOST is not on this machine; name it as host:port in allowed_docker_hosts in bcloud.toml to allow it") }
     [.Tcp { host: name, port: port.to_u16() }]
+}
+
+/// A numeric address or a name that DNS can hold.
+priv fn is_host(name: str) -> bool {
+    if (try std.sys.IpAddr.parse(name)) is .Ok(_) { return true }
+    if name.len() == 0 || name.len() > 253 || name.starts_with("-") || name.starts_with(".") { return false }
+    for i in 0..name.len() { let b = name.byte(i); if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' && b != '_' { return false } }
+    true
 }
 
 /// A container name or id, and nothing that could be an option, a path or a query.
@@ -51,14 +65,12 @@ pub fn check_container(name: str) fails { DockerError } {
 
 // ---- HTTP
 
-priv fn dial(at: Endpoint) -> std.os.Fd needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+priv fn dial(at: Endpoint) -> std.os.Fd needs { std.sys.Dns, std.sys.Net, std.sys.Unix } fails { DockerError } {
     match at {
-        .Socket { path } => std.sys.Unix.connect(path)?,
+        .Socket { path } => std.sys.Unix.connect(path) catch { std.sys.IoError { .. } => fail DockerError { code: "docker", why: "no Docker daemon answers on this machine" } },
         .Tcp { host, port } => {
-            let to = if bcloud.names.lower(host) == "localhost" { std.sys.SocketAddr.localhost(port) } else {
-                std.sys.SocketAddr.parse_ip(host, port) catch { std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: "" } }
-            }
-            std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+            let .Some(to) = bcloud.pg.address(host, port) else { fail DockerError { code: "docker", why: "the Docker host has no address" } }
+            std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { std.sys.IoError { .. } => fail DockerError { code: "docker", why: "no Docker daemon answers there" } }
         }
     }
 }
@@ -85,11 +97,12 @@ priv fn unchunk(raw: [u8]) -> Vec<u8> fails { DockerError } {
     out.into_vec()
 }
 
-priv fn get_now(ends: Vec<Endpoint>, path: str) -> Vec<u8> needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
+priv fn get_now(ends: Vec<Endpoint>, path: str) -> Vec<u8> needs { std.sys.Dns, std.sys.Net, std.sys.Unix } fails { DockerError } {
     let rx = std.bytes.Bytes.new()
     let linked = false
+    let why: str = ""
     for e in ends {
-        let fd = match try dial(e) { .Ok(fd) => move fd, .Err(_) => { continue } }
+        let fd = match try dial(e) { .Ok(fd) => move fd, .Err(e) => { why = e.why.clone(); continue } }
         defer std.sys.Net.close_quiet(move fd)
         linked = true
         try {
@@ -100,7 +113,7 @@ priv fn get_now(ends: Vec<Endpoint>, path: str) -> Vec<u8> needs { std.sys.Net, 
         } catch { std.sys.IoError { .. } => fail DockerError { code: "docker", why: "the connection to the Docker daemon broke" }, _ => ? }
         break
     }
-    if !linked { fail DockerError { code: "docker", why: "no Docker daemon answers on this machine" } }
+    if !linked { fail DockerError { code: "docker", why } }
     let raw = rx.view_of()
     let split = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
     if split == raw.len() || raw.len() < 12 { fail broken() }
@@ -112,14 +125,14 @@ priv fn get_now(ends: Vec<Endpoint>, path: str) -> Vec<u8> needs { std.sys.Net, 
     if head.contains("transfer-encoding: chunked") { unchunk(body)? } else { body.to_vec() }
 }
 
-priv fn get(ends: Vec<Endpoint>, path: str) -> Vec<u8> needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
+priv fn get(ends: Vec<Endpoint>, path: str) -> Vec<u8> needs { std.sys.Dns, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
     try { with_timeout(std.time.seconds(LIMIT_SECONDS)) { get_now(ends, path)? } } catch {
         std.tasks.Timeout { .. } => fail DockerError { code: "timeout", why: "the Docker daemon did not answer in time" },
         _ => ?,
     }
 }
 
-priv fn get_json(ends: Vec<Endpoint>, path: str) -> std.json.Value needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
+priv fn get_json(ends: Vec<Endpoint>, path: str) -> std.json.Value needs { std.sys.Dns, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
     let body = get(ends, path)?
     std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail broken() }
 }
@@ -150,7 +163,7 @@ priv fn name_of(s: str) -> str { if s.starts_with("/") { s[1..].clone() } else {
 
 pub struct Container { pub id: str, pub name: str, pub image: str, pub state: str, pub status: str, pub ports: Vec<str> }
 
-pub fn ps(ends: Vec<Endpoint>, all_: bool) -> Vec<Container> needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
+pub fn ps(ends: Vec<Endpoint>, all_: bool) -> Vec<Container> needs { std.sys.Dns, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
     let list = get_json(ends, "/containers/json?all=${if all_ { "1" } else { "0" }}")?
     if !list.is_array() { fail broken() }
     let out: Vec<Container> = []
@@ -188,7 +201,7 @@ priv fn strings(v: std.json.Value, path: [str]) -> Vec<str> {
     out
 }
 
-pub fn inspect(ends: Vec<Endpoint>, container: str) -> Details needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
+pub fn inspect(ends: Vec<Endpoint>, container: str) -> Details needs { std.sys.Dns, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
     check_container(container)?
     let v = get_json(ends, "/containers/$container/json")?
     let d = Details {
@@ -296,7 +309,7 @@ priv fn plain(raw: [u8]) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-pub fn logs(ends: Vec<Endpoint>, container: str, tail: u64) -> str needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
+pub fn logs(ends: Vec<Endpoint>, container: str, tail: u64) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { DockerError } {
     check_container(container)?
     let v = get_json(ends, "/containers/$container/json")?
     let raw = get(ends, "/containers/$container/logs?stdout=1&stderr=1&tail=${std.num.clamp(tail, 1, MAX_TAIL)}")?
@@ -307,11 +320,32 @@ pub fn logs(ends: Vec<Endpoint>, container: str, tail: u64) -> str needs { std.s
 test "docker: which daemon" {
     assert endpoint("", "/h", [])?.len() == 2
     assert endpoint("unix:///run/d.sock", "", [])? == [Endpoint.Socket { path: "/run/d.sock" }]
-    assert endpoint("tcp://127.0.0.1:2375", "", [])? == [Endpoint.Tcp { host: "127.0.0.1", port: 2375 }]
-    assert endpoint("tcp://198.51.100.10:2375", "", ["198.51.100.10:2375"])?.len() == 1
-    for bad in ["tcp://198.51.100.10:2375", "ssh://user@198.51.100.10", "tcp://127.0.0.1.example.com:1", "tcp://127.0.0.1", "npipe://x", "unix://x", "http://127.0.0.1:1", "tcp://127.0.0.1:2375@198.51.100.10:2375"] {
-        let why = try { let _ = endpoint(bad, "", [])?; "" } catch { e => "${e.code} ${e.why}" }
-        assert why != "" && !why.contains("198.51")
+    assert endpoint("tcp://198.51.100.10:2375", "", ["198.51.100.10:2375"])? == [Endpoint.Tcp { host: "198.51.100.10", port: 2375 }]
+    for start in ["", "tcp://", "http://"] {
+        for end in ["", "/"] {
+            assert endpoint("${start}127.0.0.1:2375$end", "", [])? == [Endpoint.Tcp { host: "127.0.0.1", port: 2375 }]
+            assert endpoint("${start}localhost:2375$end", "", [])? == [Endpoint.Tcp { host: "localhost", port: 2375 }]
+            assert endpoint("${start}[::1]:2375$end", "", [])? == [Endpoint.Tcp { host: "::1", port: 2375 }]
+            assert endpoint("${start}Build.example.com:2375$end", "", ["build.example.com:2375"])? == [Endpoint.Tcp { host: "Build.example.com", port: 2375 }]
+        }
+    }
+    for bad in [
+        "tcp://198.51.100.10:2375", "ssh://user@198.51.100.10", "tcp://127.0.0.1.example.com:1", "tcp://127.0.0.1", "npipe://x", "unix://x", "https://127.0.0.1:1", "tcp://127.0.0.1:2375@198.51.100.10:2375",
+        "localhost", "tcp://localhost", "localhost:", ":2375", "localhost:0", "localhost:65536", "localhost:2375/x", "tcp://http://localhost:1", "build.example.com:2375", "build.example.com:2376", "a b:1", "-x:1",
+    ] {
+        let why = try { let _ = endpoint(bad, "", ["build.example.com:2377"])?; "" } catch { e => "${e.code} ${e.why}" }
+        assert why.starts_with("docker_host_refused ") && !why.contains("198.51") && !why.contains("example.com")
+    }
+    // An entry that allows a name does not make it one that can be looked up.
+    assert try { let _ = endpoint("u:p@x:1", "", ["u:p@x:1"])?; false } catch { DockerError { .. } => true }
+}
+
+test "docker: a host by name" {
+    provide { std.sys.Dns = bcloud.mock.Names } {
+        assert bcloud.pg.address("LocalHost", 2375) is .Some(a) && "$a" == "127.0.0.1:2375"
+        assert bcloud.pg.address("198.51.100.10", 2375) is .Some(b) && "$b" == "198.51.100.10:2375"
+        assert bcloud.pg.address("build.example.com", 2375) is .Some(c) && "$c" == "127.0.0.1:2375"
+        assert bcloud.pg.address("gone.example.com", 2375) is .None
     }
 }
 

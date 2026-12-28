@@ -36,9 +36,9 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 ## `bsafe`
 
-`vendor/bsafe` is commit `11e596542a69d7ccf02c44d520e731ffb81713bf` of `bsafe`, unchanged. A Git dependency would need the
+`vendor/bsafe` is commit `10988f99c004e7c8da0618a0b8f459b707205534` of `bsafe`, unchanged. A Git dependency would need the
 path of a local clone in `package.lock`, and that is a personal path. Never edit the copy. This has to print the tree of that
-commit, `df9e849d0920166b954d022914dea54916c26614`:
+commit, `7e3cb2dccb5df4740062e9b5eb8985705306197a`:
 
 ```sh
 git rev-parse HEAD:vendor/bsafe

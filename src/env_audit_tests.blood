@@ -5,8 +5,21 @@ priv fn names_of(r: Report) -> str { std.text.join([k.name.clone() for k in r.ke
 test "env: keys, never pieces of values" {
     let text = "# note\nexport DB_PASSWORD=hunter22\nEMPTY=\nURL=\"postgres://u:p@h/d\"\nKEY=-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nAbCdEf12=\nx7QaB==\n-----END PRIVATE KEY-----\nQUOTED=\"-----BEGIN RSA PRIVATE KEY-----\nMIIabc=\nFAKE_KEY=x\n-----END RSA PRIVATE KEY-----\"\nLAST=1\nLONG=a\\\n  tail=b\nlog.level=info\n"
     let r = parse_env(text)
-    std.test.assert_eq("names", names_of(r), "DB_PASSWORD EMPTY URL KEY QUOTED LAST LONG log.level")
+    std.test.assert_eq("names", names_of(r), "DB_PASSWORD EMPTY URL KEY QUOTED LAST LONG tail log.level")
     assert r.keys[0].sensitive && r.keys[0].line == 2 && r.keys[1].empty && !r.keys[0].empty && r.key_blocks == 2 && !r.open_quote
+}
+
+test "env: a backslash at the end of a value does not hide the next key" {
+    for end in ["\n", "\r\n"] {
+        let r = parse_env("WINDIR=C:\\demo\\${end}API_KEY=secret${end}")
+        std.test.assert_eq("names", names_of(r), "WINDIR API_KEY")
+        assert r.unclear == 0 && !r.open_quote && r.keys[0].line == 1 && r.keys[1].line == 2 && !r.keys[0].empty && !r.keys[1].empty && r.keys[1].sensitive
+        assert r.keys[0].value == "C:\\demo\\" && r.keys[1].value == "secret"
+    }
+    let many = parse_env("A=x\\\nB=y\\\n\\\nC=\\\n# note \\\nPORT=5432\n")
+    std.test.assert_eq("many", names_of(many), "A B C PORT")
+    // A line with nothing but a backslash is no key, and it is counted.
+    assert many.unclear == 1
 }
 
 test "env: the tail of a key without its beginning" {

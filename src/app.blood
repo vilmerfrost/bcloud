@@ -162,7 +162,7 @@ priv fn daemon(s: Settings) -> Vec<bcloud.docker.Endpoint> needs { std.sys.Fs } 
     try { bcloud.docker.endpoint(s.docker_host, s.home, cfg.allowed_docker_hosts)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
 }
 
-pub fn docker_ps(s: Settings, all_: bool) -> Result_ needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
+pub fn docker_ps(s: Settings, all_: bool) -> Result_ needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
     let at = daemon(s)?
     let list = try { bcloud.docker.ps(at, all_)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
     let items: Vec<str> = []
@@ -175,14 +175,14 @@ pub fn docker_ps(s: Settings, all_: bool) -> Result_ needs { std.sys.Fs, std.sys
     Result_ { json: "{\"ok\":true,\"containers\":[${std.text.join(items, ",")}]}", text: std.text.join(lines, "\n"), bad: false }
 }
 
-pub fn docker_logs(s: Settings, container: str, tail: u64) -> Result_ needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
+pub fn docker_logs(s: Settings, container: str, tail: u64) -> Result_ needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
     try { bcloud.docker.check_container(container)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
     let at = daemon(s)?
     let text = try { bcloud.docker.logs(at, container, tail)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
     Result_ { json: "{\"ok\":true,\"log\":${bcloud.clean.quote(text)}}", text, bad: false }
 }
 
-pub fn docker_inspect(s: Settings, container: str) -> Result_ needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
+pub fn docker_inspect(s: Settings, container: str) -> Result_ needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
     try { bcloud.docker.check_container(container)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
     let at = daemon(s)?
     let d = try { bcloud.docker.inspect(at, container)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }

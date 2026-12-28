@@ -57,6 +57,10 @@ this machine only, or trust. A password is never sent in clear text.
 followed. Environment values never come out. Secrets that a container was given are looked for in its log as they are, so a
 log line that prints a password without any hint is clean too.
 
+`DOCKER_HOST` may be a `unix://` socket or `host:port`, alone or behind `tcp://` or `http://`. The host is `localhost`, an IP address
+or a DNS name. Every host but this machine has to stand as `host:port` in `allowed_docker_hosts`, and its name is looked up only
+after that check.
+
 **The compiler keeps the limits.** `package.blood` grants no `.Process`, so this program cannot start another one.
 
 Every answer goes through `bsafe.redact` at the end as well.
@@ -86,7 +90,12 @@ Tools: `bcloud_env_audit`, `bcloud_pg_query`, `bcloud_pg_schema`, `bcloud_docker
 - **Schema goes by name.** `pg schema` marks sensitive names. It does not follow views; `pg query` does.
 - **No TLS.** On an allowed remote host the rows cross the network in the open. Use a tunnel to this machine instead.
 - **A socket may be a tunnel.** `bcloud` cannot see where a local port or socket that somebody forwarded leads.
-- **Bicep is read, not compiled.** Values that come from modules, parameter files or expressions are not followed.
+- **Bicep is read, not compiled.** Values that come from modules, parameter files or expressions are not followed. Inside `${...}`
+  it looks for `listKeys()` and its like in outputs, and for secrets written there. `open-to-internet` needs `access: 'Allow'`
+  and `direction: 'Inbound'` as plain texts next to `sourceAddressPrefix` or `sourceAddressPrefixes`: a rule that takes one of them
+  from a parameter is not reported.
+- **An `.env` value ends with its line,** unless a quote is open. A backslash at the end belongs to the value, as in
+  `WINDIR=C:\demo\`, and does not join the next line to it.
 - **Pre-alpha cryptography.** SCRAM uses `std.crypto` of Blood, which is not audited. Windows is not supported, and Linux has
   not been tested yet.
 
@@ -99,6 +108,6 @@ bsynth scan --repo . --json
 ```
 
 [bsafe](vendor/bsafe) is linked as a workspace member, an exact copy of its commit
-`11e596542a69d7ccf02c44d520e731ffb81713bf`. See [AGENTS.md](AGENTS.md) for how to prove that.
+`10988f99c004e7c8da0618a0b8f459b707205534`. See [AGENTS.md](AGENTS.md) for how to prove that.
 
 MIT license.

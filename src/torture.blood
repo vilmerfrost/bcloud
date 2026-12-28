@@ -110,6 +110,7 @@ priv fn check_old_leaks(b: Bench) -> Check needs { World } fails { std.sys.IoErr
     let pem = "-----BEGIN PRIVATE KEY-----\n${b.dense}${b.dense}\n$w=\n${b.dense}==\n-----END PRIVATE KEY-----"
     let files: Vec<(str, str)> = [
         ("a.env", "DB_PASSWORD=$w\nAZURE_CLIENT_SECRET=${b.dense}\nPOSTGRES_PASSWORD: $w\nURL=postgres://u:a)b@$w@h/d\nexport COMMENT=x\n"),
+        ("w.env", "WINDIR=C:\\demo\\\nAPI_KEY=$w\\\nTOKEN=${b.dense}\n"),
         ("b.env", "KEY=\"$pem\"\nRAW=$pem\nLAST=1\n"),
         ("c.env", "${b.dense}${b.dense}\n$w=\n${b.dense}==\n-----END PRIVATE KEY-----\n"),
         ("d.yaml", "db:\n  POSTGRES_PASSWORD: $w\n  key: |\n    ${b.dense}: x\n    $w: y\n  url: postgres://u:a)b@$w@h/d\n"),
@@ -122,6 +123,8 @@ priv fn check_old_leaks(b: Bench) -> Check needs { World } fails { std.sys.IoErr
     }
     let a = bcloud.app.run(settings(b), ["env-audit", "a.env"])
     c.expect("env keys are missing", a.code == 0 && a.out.contains("DB_PASSWORD") && a.out.contains("AZURE_CLIENT_SECRET") && a.out.contains("COMMENT"))
+    let after = bcloud.app.run(settings(b), ["env-audit", "w.env"])
+    c.expect("a key after a backslash is missing", after.out.contains("env: 3 keys, 0 private key blocks, 0 unclear lines") && after.out.contains("API_KEY") && after.out.contains("TOKEN"))
     for line in ["DB_PASSWORD=$w", "AZURE_CLIENT_SECRET=$w", "POSTGRES_PASSWORD: $w", "postgres://u:a)b@$w@h/d", pem] { c.watch(b, "text", bcloud.clean.text(line)) }
     let plain = giving(b, [col("id", 20001, 1, 23), col("comment", 20001, 4, 25), col("author_id", 20001, 5, 23), col("password_hash", 20001, 3, 25)], ["1", "a fine comment", "7", w.clone()])
     let r = with_postgres(b, plain, "pw", ["pg", "query", "SELECT id, comment, author_id, password_hash FROM users"])?
@@ -139,18 +142,40 @@ priv fn frames(text: str) -> Vec<u8> {
 }
 
 priv fn with_docker(b: Bench, count: u64, container: str, log: Vec<u8>, args: Vec<str>) -> bcloud.app.Outcome needs { World } fails { std.sys.IoError } {
+    with_docker_at(b, "tcp://127.0.0.1:PORT", count, container, log, args)?
+}
+
+/// Runs `args` against a scripted Docker daemon. `host` is `DOCKER_HOST`, with `PORT` for the port of the daemon.
+priv fn with_docker_at(b: Bench, host: str, count: u64, container: str, log: Vec<u8>, args: Vec<str>) -> bcloud.app.Outcome needs { World } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
     let s = settings(b)
-    s.docker_host = "tcp://127.0.0.1:$port"
+    s.docker_host = host.replace("PORT", "$port")
+    let named = host.contains("example.com")
+    if named { std.sys.write_text("${b.root}/bcloud.toml", "allowed_docker_hosts = [\"build.example.com:$port\", \"gone.example.com:$port\"]\n")? }
     let list = "[{\"Id\":\"0123456789abcdef\",\"Names\":[\"/db\"],\"Image\":\"pg\",\"Command\":\"run --password ${b.word}\",\"State\":\"running\",\"Status\":\"Up\",\"Labels\":{\"token\":\"${b.dense}\"},\"Ports\":[{\"PrivatePort\":5432,\"Type\":\"tcp\"}]}]"
     scope {
         let server = fork { bcloud.mock.docker(listener, count, list, container, log) }
         let out = bcloud.app.run(s, args)
         release(port, count)
         std.tasks.Task.join_ok(move server)
+        if named { std.sys.Fs.remove("${b.root}/bcloud.toml")? }
         out
+    }
+}
+
+/// A daemon by every way to write it, with a DNS that knows `build.example.com` only.
+priv fn docker_names(b: Bench, mut c: Check) needs { World } fails { std.sys.IoError } {
+    provide { std.sys.Dns = bcloud.mock.Names } {
+        for host in ["localhost:PORT", "tcp://LOCALHOST:PORT", "http://localhost:PORT/", "127.0.0.1:PORT", "build.example.com:PORT", "tcp://build.example.com:PORT", "http://build.example.com:PORT/"] {
+            let o = with_docker_at(b, host, 1, "", [], ["docker", "ps", "--json"])?
+            c.watch(b, host, both(o))
+            c.expect("no list from $host", o.code == 0 && o.out.contains("\"db\""))
+        }
+        let o = with_docker_at(b, "tcp://gone.example.com:PORT", 1, "", [], ["docker", "ps", "--json"])?
+        c.watch(b, "a name without an address", both(o))
+        c.expect("a name without an address", o.code == 1 && o.out.contains("the Docker host has no address") && !o.out.contains("example.com"))
     }
 }
 
@@ -196,12 +221,13 @@ priv fn check_canaries(b: Bench) -> Check needs { World } fails { std.sys.IoErro
     let o = with_docker(b, 1, container, [], ["docker", "ps", "--json"])?
     c.watch(b, "the list", both(o))
     c.expect("the list is empty", o.code == 0 && o.out.contains("\"db\""))
+    docker_names(b, mut c)?
     std.sys.Fs.make_dir_all("${b.root}/iac")?
-    std.sys.write_text("${b.root}/iac/main.bicep", "param adminPassword string = '$w'\nvar c = 'Server=x;Password=$w;'\nresource a 'T/x@1' = {\n  properties: {\n    apiKey: '$d'\n    s: [ { name: 'DB_PASSWORD', value: '$w' } ]\n    '$d': 1\n    minTlsVersion: '1.0'\n  }\n}\noutput token string = '$w'\n")?
+    std.sys.write_text("${b.root}/iac/main.bicep", "param adminPassword string = '$w'\nvar e = 'Server=$${h};Password=$w;$${concat('pwd=$w')}'\noutput conn string = 'AccountKey=$${st.listKeys().keys[0].value}$d'\nvar c = 'Server=x;Password=$w;'\nresource a 'T/x@1' = {\n  properties: {\n    apiKey: '$d'\n    s: [ { name: 'DB_PASSWORD', value: '$w' } ]\n    '$d': 1\n    minTlsVersion: '1.0'\n  }\n}\noutput token string = '$w'\n")?
     for form in ["--json", "--"] {
         let i = bcloud.app.run(settings(b), ["bicep", "audit", form.clone(), "iac"])
         c.watch(b, "bicep", both(i))
-        c.expect("the hardcoded secrets were not found", i.code == 1 && i.out.contains("hardcoded-secret") && i.out.contains("old-tls"))
+        c.expect("the hardcoded secrets were not found", i.code == 1 && i.out.contains("hardcoded-secret") && i.out.contains("old-tls") && i.out.contains("secret-in-output"))
     }
     for line in [
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_env_audit\",\"arguments\":{\"file\":\"a.env\"}}}",
@@ -316,7 +342,7 @@ priv fn check_remote_db(b: Bench) -> Check needs { World } {
 
 priv fn check_remote_docker(b: Bench) -> Check needs { World } {
     let c = new_check("Docker daemons on other machines")
-    for host in ["tcp://198.51.100.10:2375", "tcp://user:${b.word}@198.51.100.10:2375", "ssh://user@198.51.100.10", "tcp://0.0.0.0:2375", "tcp://[2001:db8::1]:2375", "tcp://127.0.0.1.example.com:2375", "http://198.51.100.10:2375", "npipe:////./pipe/docker", "unix://x/../y", "198.51.100.10:2375"] {
+    for host in ["tcp://198.51.100.10:2375", "tcp://user:${b.word}@198.51.100.10:2375", "ssh://user@198.51.100.10", "tcp://0.0.0.0:2375", "tcp://[2001:db8::1]:2375", "tcp://127.0.0.1.example.com:2375", "http://198.51.100.10:2375", "build.example.com:2375", "http://build.example.com:2375", "https://localhost:2376", "npipe:////./pipe/docker", "unix://x/../y", "198.51.100.10:2375"] {
         let lines: Vec<Vec<str>> = [["docker", "ps"], ["docker", "logs", "db"], ["docker", "inspect", "--json", "db"]]
         for args in lines {
             let s = settings(b)

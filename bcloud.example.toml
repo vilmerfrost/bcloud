@@ -4,7 +4,7 @@
 # Database hosts, exactly as they stand in the connection URL. No wildcards. bcloud has no TLS: see README.
 allowed_db_hosts = ["db.example.com"]
 
-# Docker daemons as host:port.
+# Docker daemons as host:port, with an IP address or a DNS name, as in DOCKER_HOST but without tcp:// or http://.
 allowed_docker_hosts = ["build.example.com:2375"]
 
 # More column names to redact.
