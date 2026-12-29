@@ -1,4 +1,10 @@
-# AGENTS.md: `bcloud`
+# AGENTS.md: `bcloud` v2.5.0
+
+Build with Blood 0.0.26. Check `bcloud --version`, `bcloud bicep --help` and `bcloud bicep audit . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
+
+The environment auditor scans quoted values in place. Escapes and multibyte values stay private.
+
+Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated flags return 2. Usage hints go to stderr, separate from JSON output.
 
 ## Rule #1: run `blood guide` first
 

@@ -1,8 +1,13 @@
 namespace bcloud.app
 
-pub const VERSION: str = "2.0.0"
+pub const VERSION: str = "2.5.0"
 
-const HELP: str = r#"bcloud: looks at databases, containers and cloud files without showing a secret
+pub const HELP: str = r#"Use this instead of printing raw settings, psql output or Docker logs (bcloud 2.5.0).
+  bcloud bicep audit . --json
+  bcloud env-audit settings.json --require REGION --json
+  bcloud pg query 'SELECT 1' --max-rows 1 --json
+
+Use local files first. Database and Docker commands need a configured target.
 
   bcloud pg query <sql>            run one SELECT, WITH ... SELECT, EXPLAIN or SHOW
       --max-rows N                 at most N rows (default 100)
@@ -16,14 +21,14 @@ const HELP: str = r#"bcloud: looks at databases, containers and cloud files with
   bcloud docker logs <container>   the end of a log, redacted   --tail N (default 200)
   bcloud docker inspect <container>
   bcloud bicep audit [dir]         secrets, public access and TLS in .bicep files, and all resources
-  bcloud mcp                       MCP server on stdin and stdout
+  bcloud mcp [--root DIR]          MCP server on stdin and stdout
   bcloud torture-check --all       attack this build and count what leaks
 
   --json                           JSON instead of text
   --root DIR                       the folder that no file may lead out of (default .)
 
 Exit status: 0 fine, 1 refused, failed or found something, 2 wrong usage.
-bcloud.toml in the root widens what is allowed. BCLOUD_OFF=1 switches everything off.
+bcloud.toml in the root widens what is allowed. BCLOUD_OFF=1 disables inspections (0) and MCP tool calls. Torture checks still run.
 "#
 
 /// Command line arguments, held against the flags a command knows.
@@ -38,10 +43,14 @@ priv fn read_args(args: Vec<str>, flags: [str], valued: [str]) -> Args fails { F
         i += 1
         if plain || !a.starts_with("-") { out.words.push(a); continue }
         if a == "--" { plain = true; continue }
-        if bcloud.names.one_of(a, flags) { out.flags.push(a); continue }
+        if bcloud.names.one_of(a, flags) {
+            if out.flags.contains(a) { fail usage("repeated flag $a") }
+            out.flags.push(a)
+            continue
+        }
         if !bcloud.names.one_of(a, valued) { fail usage("a flag that this command does not know; see bcloud --help") }
-        if i >= args.len() || args[i].starts_with("-") { fail usage("a flag without its value; see bcloud --help") }
-        if out.value(a) != "" { fail usage("a flag that stands there twice") }
+        if i >= args.len() || args[i].is_empty() || args[i].starts_with("-") { fail usage("missing value for $a") }
+        if out.value(a) != "" { fail usage("repeated flag $a") }
         out.values.push((a, args[i].clone()))
         i += 1
     }
@@ -58,7 +67,7 @@ priv fn Args.number(a: Args, name: str, fallback: u64) -> u64 fails { Failure } 
     std.num.parse_u64(v) catch { std.Malformed { .. } => fail usage("a flag that needs a number"), std.Overflow { .. } => fail usage("a flag that needs a smaller number") }
 }
 priv fn Args.one(a: Args, what: str) -> str fails { Failure } {
-    if a.words.len() != 1 { fail usage("exactly one $what is needed") }
+    if a.words.len() != 1 || a.words[0].is_empty() { fail usage("exactly one $what is needed") }
     a.words[0].clone()
 }
 priv fn Args.none(a: Args) fails { Failure } { if a.words.len() > 0 { fail usage("an argument too many; see bcloud --help") } }
@@ -100,10 +109,34 @@ priv fn dispatch(s: Settings, command: str, rest: Vec<str>) -> Result_ needs { s
     }
 }
 
+pub fn wants_help(args: Vec<str>) -> bool {
+    if args.is_empty() { return false }
+    if args.len() == 1 && bcloud.names.one_of(args[0], ["--help","-h","help"]) { return true }
+    let group = bcloud.names.one_of(args[0], ["pg","docker","bicep"])
+    if args.len() != 2 && !(group && args.len() == 3 && !args[1].starts_with("-")) { return false }
+    if !bcloud.names.one_of(args[args.len() - 1], ["--help","-h"]) { return false }
+    group || bcloud.names.one_of(args[0], ["mcp","torture-check","env-audit"])
+}
+
+priv fn bad_options(message: str, json: bool) -> Outcome {
+    let out = if json { "${error_json(usage(message))}\n" } else { "" }
+    Outcome { code: 2, out, err: "bcloud: $message\n$HELP" }
+}
+
+test "all help paths and duplicate flags are handled before access" {
+    for name in ["pg","docker","bicep","env-audit","mcp","torture-check"] { assert wants_help([name.clone(),"--help"]) }
+    for pair in [("pg","schema"),("pg","query"),("docker","ps"),("docker","logs"),("docker","inspect"),("bicep","audit")] {
+        assert wants_help([pair.0.clone(),pair.1.clone(),"--help"])
+    }
+    assert (try read_args(["--all","--all"], ["--all"], [])) is .Err(_)
+    assert (try read_args(["--tail"], [], ["--tail"])) is .Err(_)
+}
+
 /// Runs one command line (without the program name) and gives back what it prints.
 pub fn run(base: Settings, args: Vec<str>) -> Outcome needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } {
     let json = false
     let root = base.root.clone()
+    let rooted = false
     let rest: Vec<str> = []
     let i: u64 = 0
     let plain = false
@@ -111,12 +144,22 @@ pub fn run(base: Settings, args: Vec<str>) -> Outcome needs { std.sys.Dns, std.s
         let a = args[i].clone()
         i += 1
         if a == "--" { plain = true }
-        if !plain && a == "--json" { json = true }
-        else if !plain && a == "--root" && i < args.len() { root = args[i].clone(); i += 1 }
+        if !plain && a == "--json" {
+            if json { return bad_options("repeated flag --json", true) }
+            json = true
+        }
+        else if !plain && a == "--root" {
+            if rooted { return bad_options("repeated flag --root", args.contains("--json")) }
+            if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { return bad_options("--root needs DIR", args.contains("--json")) }
+            rooted = true
+            root = args[i].clone()
+            i += 1
+        }
         else { rest.push(a) }
     }
-    if rest.len() == 0 || rest[0] == "--help" || rest[0] == "-h" || rest[0] == "help" { return Outcome { code: 0, out: HELP.clone(), err: "" } }
-    if rest[0] == "--version" { return Outcome { code: 0, out: "bcloud $VERSION\n", err: "" } }
+    if rest.is_empty() { return bad_options("missing command", json) }
+    if wants_help(rest) { return Outcome { code: 0, out: HELP.clone(), err: "" } }
+    if rest.len() == 1 && rest[0] == "--version" { return Outcome { code: 0, out: "bcloud $VERSION\n", err: "" } }
     if base.off { return Outcome { code: 0, out: if json { "{\"ok\":true,\"disabled\":true}\n" } else { "bcloud is off (BCLOUD_OFF=1); nothing was read\n" }, err: "" } }
     let command = rest.remove(0) ?? ""
     if (command == "pg" || command == "docker" || command == "bicep") && rest.len() > 0 { command = "$command ${rest.remove(0) ?? ""}" }
@@ -125,7 +168,12 @@ pub fn run(base: Settings, args: Vec<str>) -> Outcome needs { std.sys.Dns, std.s
         Outcome { code: if r.bad { 1 } else { 0 }, out: "${if json { bcloud.clean.json(r.json, WITHHELD) } else { bcloud.clean.text(r.text) }}\n", err: "" }
     } catch { e => {
         let code: u8 = if e.code == "usage" { 2 } else { 1 }
-        if json { Outcome { code, out: "${bcloud.clean.json(error_json(e), WITHHELD)}\n", err: "" } } else { Outcome { code, out: "", err: bcloud.clean.text("bcloud: ${e.code}: ${e.why}\n") } }
+        let hint = if code == 2 { HELP.clone() } else { "" }
+        if json { Outcome { code, out: "${bcloud.clean.json(error_json(e), WITHHELD)}\n", err: hint } }
+        else {
+            let message = bcloud.clean.text("bcloud: ${e.code}: ${e.why}\n")
+            Outcome { code, out: "", err: "$message$hint" }
+        }
     } }
 }
 

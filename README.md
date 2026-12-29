@@ -1,7 +1,17 @@
-# bcloud
+# bcloud v2.5.0
+
+## Quick start for agents
+
+Start with `bcloud bicep audit . --json`. Use `bcloud --version` to check the installed build and `bcloud bicep --help` for syntax. In managed repositories follow the local runner and approval rules. In other repositories, run the CLI directly. A missing command exits 2.
+
+Pass `--root DIR` to limit file access. Exit 0 means success, 1 means findings, refusal or failure, and 2 means usage. `BCLOUD_OFF=1` disables inspections and MCP tool calls. The self-tests still run.
+
+The environment auditor scans quoted values in place. Escapes and multibyte values stay private.
+
+Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated flags return 2. Usage hints go to stderr, separate from JSON output.
 
 Looks at PostgreSQL databases, Docker containers, Bicep files and `.env` files without showing a secret. A command line
-tool and an MCP server in one binary. Pure Blood `0.0.25`: no Python, no `psql`, no `docker` and no `az` program behind it.
+tool and an MCP server in one binary. Pure Blood `0.0.26`: no Python, no `psql`, no `docker` and no `az` program behind it.
 
 ```sh
 blood build --release -o ./bcloud
@@ -29,8 +39,7 @@ id | comment | password_hash
 | `bcloud torture-check --all` | attacks this build and counts the bytes that leak |
 
 `--json` gives JSON, `--root DIR` sets the folder that no file may lead out of. Exit status: `0` fine, `1` refused, failed
-or found something, `2` wrong usage. `BCLOUD_OFF=1` switches everything off: commands and MCP tools answer that they are
-off, read nothing and exit `0`. It never means "without protection".
+or found something, `2` wrong usage. `BCLOUD_OFF=1` returns disabled inspection results. MCP tool calls report disabled. Help, version and torture checks remain available.
 
 The connection URL is not accepted on the command line, where other users of the machine can read it.
 
@@ -111,3 +120,14 @@ bsynth scan --repo . --json
 `bd21c96f58007b7b8d8dda26775241bd849f531b`. See [AGENTS.md](AGENTS.md) for how to prove that.
 
 MIT license.
+
+## Release measurements
+
+Run `env-audit` with JSON output on 128 synthetic settings, each with a 4,096-byte quoted value. Both builds used Blood 0.0.26. Each cell gives the median of seven runs from 2.0.0 to 2.5.0. Wall time includes process launch and the timing utility. Peak RSS comes from `/usr/bin/time -l` on macOS and GNU time on Linux.
+
+| Host | Wall time (ms) | Peak RSS (KiB) |
+| --- | ---: | ---: |
+| macOS arm64 | 40.322 → 4.726 | 6336 → 6336 |
+| Linux x86_64 | 50.714 → 3.960 | 5632 → 5632 |
+
+Blood allocation profiling reported 530.3K allocations before and 5.8K after. Peak RSS stayed flat. Timings depend on host load.

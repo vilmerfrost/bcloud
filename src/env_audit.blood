@@ -56,13 +56,22 @@ priv fn new_key(name: str, line: u64, value: str) -> Key {
 
 /// Where the quote `mark` closes in `s` from `from` on. A backslash protects a double quote.
 priv fn closing(s: str, from: u64, mark: str) -> Option<u64> {
+    // The marker is ASCII. Compare borrowed bytes even inside UTF-8 values.
+    let bytes: [u8] = s
     let i = from
     while i + mark.len() <= s.len() {
         if s.byte(i) == '\\' && mark.starts_with("\"") { i += 2; continue }
-        if std.bytes.eq(std.bytes.of_str(s).view_of()[i..i + mark.len()], mark) { return .Some(i) }
+        if std.bytes.eq(bytes[i..i + mark.len()], mark) { return .Some(i) }
         i += 1
     }
     .None
+}
+
+test "quoted multibyte values with escaped quotes stay inside the value" {
+    let r = parse_env("LABEL=\"café\\\"ok\"\r\nREGION=here")
+    assert !r.open_quote && r.keys.len() == 2 && r.keys[1].name == "REGION"
+    assert bcloud.app.wants_help(["docker","logs","--help"])
+    assert !bcloud.app.wants_help(["env-audit","--","--help"])
 }
 
 priv fn quote_of(value: str) -> str {

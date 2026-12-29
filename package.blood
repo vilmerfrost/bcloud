@@ -1,6 +1,6 @@
 Package {
     name: "bcloud"
-    version: "2.0.0"
+    version: "2.5.0"
     entry: "bcloud.main"
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
     deps: [
