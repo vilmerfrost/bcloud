@@ -42,7 +42,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 ## `bsafe`
 
-`vendor/bsafe` is commit `bd21c96f58007b7b8d8dda26775241bd849f531b` of `bsafe`, unchanged. Vendored as a workspace member so builds stay completely offline. Never edit the copy. This has to print the tree of that
+`vendor/bsafe` is commit `bd21c96f58007b7b8d8dda26775241bd849f531b` of `bsafe`, unchanged. This workspace member stays local. Fetch the pinned `btelemetry` dependency before building offline. Never edit the copy. This has to print the tree of that
 commit, `89ab9689c6d9bfaeb48a87bf5f506696cbd614f5`:
 
 ```sh

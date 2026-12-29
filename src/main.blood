@@ -13,9 +13,43 @@ priv fn torture(json: bool) -> u8 needs { bcloud.torture.World, std.sys.Stdio } 
     if result.1 { 0 } else { 1 }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let args = std.os.args()
+// Count completed stdout writes at the CLI boundary. Forward every other
+// operation to the original host, including bounded reads and stderr.
+priv layer CountStdout(total: std.sync.Atomic<u64>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+        let _ = total.fetch_add(bytes.len(), .Relaxed)
+    }
+    ..
+}
+
+// Never use a caller-supplied label, even for an unknown lowercase command.
+priv fn telemetry_command(args: Vec<str>) -> str {
+    // Global options can precede the command. Skip their values as well.
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "--json" { i += 1; continue }
+        if args[i] == "--root" { i += 2; continue }
+        break
+    }
+    if i >= args.len() { return "" }
+    match args[i] {
+        "--help" | "-h" | "help" => "help",
+        "--version" => "version",
+        "pg" => "pg",
+        "docker" => "docker",
+        "bicep" => "bicep",
+        "env-audit" => "env-audit",
+        "mcp" => "mcp",
+        "torture-check" => "torture-check",
+        _ => "",
+    }
+}
+
+priv fn run_counted(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
+    needs { bcloud.torture.World, std.sys.Stdio }
+{
+    provide { CountStdout(total) } {
         if bcloud.app.wants_help(args) {
             std.sys.Stdio.write_out_no_sigpipe(bcloud.app.HELP) ?? { return 1 }
             return 0
@@ -39,6 +73,32 @@ pub fn main() -> u8 {
         } catch {
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bcloud: input or output failed"); 1 }
             std.os.Errno { .. } => { std.sys.Stdio.eprintln("bcloud: no random numbers"); 1 }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let args = std.os.args()
+        let span = btelemetry.begin("bcloud", telemetry_command(args))
+        let total = std.sync.Atomic.new(0u64)
+        let code = run_counted(args, total)
+        btelemetry.finish_with_bytes(span, total.load(.Relaxed), code)
+        code
+    }
+}
+
+test "telemetry counts stdout bytes and only labels known commands" {
+    assert telemetry_command(["privateword"]) == ""
+    assert telemetry_command(["--version"]) == "version"
+    assert telemetry_command(["--root", "docker", "--json", "bicep", "audit", "."]) == "bicep"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            let total = std.sync.Atomic.new(0u64)
+            assert run_counted(["--version"], total) == 0
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert output.starts_with("bcloud ") && total.load(.Relaxed) == output.len()
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
         }
     }
 }
