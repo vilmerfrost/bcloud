@@ -83,6 +83,15 @@ priv fn call(s: bcloud.app.Settings, name: str, args: std.json.Value) -> bcloud.
 
 /// Answers one line; `.None` for a notification.
 pub fn handle(s: bcloud.app.Settings, line: str) -> Option<str> needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } {
+    let info = CallInfo {}
+    handle_tracked(s, line, mut info)
+}
+
+// An empty label means this frame is outside tools/call. Default to failure
+// so validation errors and early JSON-RPC error replies count too.
+priv struct CallInfo { cmd: str = "", code: u8 = 1 }
+
+priv fn handle_tracked(s: bcloud.app.Settings, line: str, mut info: CallInfo) -> Option<str> needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } {
     let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => return .Some(problem("null", -32700, "that is not JSON")) }
     if !v.is_object() { return .Some(problem("null", -32600, "that is not one JSON-RPC request")) }
     let id: str = ""
@@ -104,10 +113,20 @@ pub fn handle(s: bcloud.app.Settings, line: str) -> Option<str> needs { std.sys.
         "tools/call" => {
             let name = if params.get_view("name") is .Some(p) { p.as_str() ?? "" } else { "" }
             let args = if params.get_view("arguments") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
+            info.cmd = match name {
+                "bcloud_env_audit" => "mcp-env-audit",
+                "bcloud_pg_query" => "mcp-pg-query",
+                "bcloud_pg_schema" => "mcp-pg-schema",
+                "bcloud_docker_ps" => "mcp-docker-ps",
+                "bcloud_docker_logs" => "mcp-docker-logs",
+                "bcloud_bicep_audit" => "mcp-bicep-audit",
+                _ => "mcp-unknown",
+            }
             // Off is no error: an agent goes on without the answer. It is never an answer without protection.
             let (doc, bad) = if s.off { ("{\"ok\":true,\"disabled\":true}", false) } else {
                 try { (call(s, name, args)?.json.clone(), false) } catch { e => (bcloud.app.error_json(e), true) }
             }
+            if !bad { info.code = 0 }
             let clean = bcloud.clean.json(doc, bcloud.app.WITHHELD)
             reply(id, "{\"content\":[{\"type\":\"text\",\"text\":${bcloud.clean.quote(clean)}}],\"isError\":$bad}")
         }
@@ -140,7 +159,7 @@ pub fn Lines.feed(mut l: Lines, chunk: [u8]) -> Vec<Option<str>> {
 }
 
 /// Answers until stdin ends.
-pub fn serve(s: bcloud.app.Settings) needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn serve(s: bcloud.app.Settings) needs { std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError } {
     let lines = Lines.new()
     let chunk = std.bytes.Bytes.new()
     loop {
@@ -148,9 +167,20 @@ pub fn serve(s: bcloud.app.Settings) needs { std.sys.Dns, std.sys.Env, std.sys.F
         let got = std.sys.Stdio.read_in_max(mut chunk, 65_536)?
         let done = if got == 0 { lines.feed(b"\n") } else { lines.feed(chunk.view_of()) }
         for line in done {
+            let info = CallInfo {}
+            let start = std.sys.Clock.now()
             let answer: Option<str> = .None
-            if line is .Some(text) { if text.trim() != "" { answer = handle(s, text) } } else { answer = .Some(problem("null", -32600, "a message over 1 MiB")) }
-            if answer is .Some(a) { std.sys.Stdio.write_out_no_sigpipe("$a\n")? }
+            if line is .Some(text) { if text.trim() != "" { answer = handle_tracked(s, text, mut info) } } else { answer = .Some(problem("null", -32600, "a message over 1 MiB")) }
+            if answer is .Some(a) {
+                let wire = "$a\n"
+                let written = try std.sys.Stdio.write_out_no_sigpipe(wire)
+                if info.cmd != "" {
+                    let us = std.sys.Clock.now().saturating_sub(start) / 1000
+                    let ok = written is .Ok(_)
+                    btelemetry.record_call("bcloud", info.cmd, us, if ok { wire.len() } else { 0 }, if ok { info.code } else { 1 })
+                }
+                if written is .Err(e) { fail e }
+            }
         }
         if got == 0 { return }
     }

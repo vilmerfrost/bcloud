@@ -47,7 +47,7 @@ priv fn telemetry_command(args: Vec<str>) -> str {
 }
 
 priv fn run_counted(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
-    needs { bcloud.torture.World, std.sys.Stdio }
+    needs { bcloud.torture.World, std.sys.Stdio, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
 {
     provide { CountStdout(total) } {
         if bcloud.app.wants_help(args) {
@@ -79,20 +79,27 @@ priv fn run_counted(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
-        let args = std.os.args()
-        let span = btelemetry.begin("bcloud", telemetry_command(args))
-        let total = std.sync.Atomic.new(0u64)
-        let code = run_counted(args, total)
-        btelemetry.finish_with_bytes(span, total.load(.Relaxed), code)
-        code
+        run_measured(std.os.args())
     }
+}
+
+priv fn run_measured(args: Vec<str>) -> u8
+    needs { bcloud.torture.World, std.sys.Stdio, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+{
+    let span = btelemetry.begin("bcloud", telemetry_command(args))
+    let total = std.sync.Atomic.new(0u64)
+    let code = run_counted(args, total)
+    if span.cmd != "mcp" || bcloud.app.wants_help(args) {
+        btelemetry.finish_with_bytes(span, total.load(.Relaxed), code)
+    }
+    code
 }
 
 test "telemetry counts stdout bytes and only labels known commands" {
     assert telemetry_command(["privateword"]) == ""
     assert telemetry_command(["--version"]) == "version"
     assert telemetry_command(["--root", "docker", "--json", "bicep", "audit", "."]) == "bicep"
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
         provide { std.sys.Stdio.Capture } {
             let total = std.sync.Atomic.new(0u64)
             assert run_counted(["--version"], total) == 0
