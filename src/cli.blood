@@ -34,6 +34,30 @@ bcloud.toml in the root widens what is allowed. BCLOUD_OFF=1 disables inspection
 /// Command line arguments, held against the flags a command knows.
 priv struct Args { words: Vec<str>, flags: Vec<str>, values: Vec<(str, str)> }
 
+/// The name of a mistyped flag or argument, cut at `=`. Anything but a plain lowercase name could hold a value and is left out.
+pub fn shown(word: str) -> str {
+    let name = word[0..(word.find("=") ?? word.len())].clone()
+    if name.is_empty() || name.len() > 32 { return "" }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_lower(b) || b == 45 || b == 95) { return "" }
+    }
+    " $name"
+}
+
+/// "unknown flag --x. " for the first flag outside `allowed`, or nothing.
+pub fn refused_flag(args: Vec<str>, allowed: [str]) -> str {
+    for a in args { if a.starts_with("-") && !bcloud.names.one_of(a, allowed) { return "unknown flag${shown(a)}. " } }
+    ""
+}
+
+test "an unknown flag is named without its value" {
+    assert refused_flag(["mcp","--root","x","--bogus"], ["--root"]) == "unknown flag --bogus. " && refused_flag(["mcp"], []) == ""
+    let why = try { let _ = read_args(["--bogus=hunter2"], [], [])?; "" } catch { e => e.why.clone() }
+    assert why.contains("unknown flag --bogus.") && !why.contains("hunter2")
+    assert shown("--Pa55word") == "" && shown("--max_rows") == " --max_rows"
+}
+
 priv fn read_args(args: Vec<str>, flags: [str], valued: [str]) -> Args fails { Failure } {
     let out = Args { words: [], flags: [], values: [] }
     let i: u64 = 0
@@ -48,7 +72,7 @@ priv fn read_args(args: Vec<str>, flags: [str], valued: [str]) -> Args fails { F
             out.flags.push(a)
             continue
         }
-        if !bcloud.names.one_of(a, valued) { fail usage("a flag that this command does not know; see bcloud --help") }
+        if !bcloud.names.one_of(a, valued) { fail usage("unknown flag${shown(a)}. See bcloud --help") }
         if i >= args.len() || args[i].is_empty() || args[i].starts_with("-") { fail usage("missing value for $a") }
         if out.value(a) != "" { fail usage("repeated flag $a") }
         out.values.push((a, args[i].clone()))

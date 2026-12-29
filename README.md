@@ -8,7 +8,7 @@ Pass `--root DIR` to limit file access. Exit 0 means success, 1 means findings, 
 
 The environment auditor scans quoted values in place. Escapes and multibyte values stay private.
 
-Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated flags return 2. Usage hints go to stderr, separate from JSON output.
+Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated flags return 2. An unknown flag or MCP argument is named when it is a plain lowercase word, cut at `=`, so a value is never repeated. Usage hints go to stderr, separate from JSON output.
 
 Looks at PostgreSQL databases, Docker containers, Bicep files and `.env` files without showing a secret. A command line
 tool and an MCP server in one binary. Pure Blood `0.0.26`: no Python, no `psql`, no `docker` and no `az` program behind it.

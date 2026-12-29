@@ -44,7 +44,7 @@ priv fn known_args(args: std.json.Value, names: [str]) fails { bcloud.app.Failur
     if args.is_null() { return }
     let .Object { keys, .. } = args else { fail wrong("the arguments are not an object") }
     for i in 0..keys.len() {
-        if !bcloud.names.one_of(keys[i], names) { fail wrong("an argument that this tool does not know") }
+        if !bcloud.names.one_of(keys[i], names) { fail wrong("unknown argument${bcloud.app.shown(keys[i])}. Allowed: ${std.text.join([n.clone() for n in names], ", ")}") }
         for j in 0..i { if keys[j] == keys[i] { fail wrong("an argument that stands there twice") } }
     }
 }

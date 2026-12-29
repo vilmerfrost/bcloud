@@ -4,7 +4,7 @@ Build with Blood 0.0.26. Check `bcloud --version`, `bcloud bicep --help` and `bc
 
 The environment auditor scans quoted values in place. Escapes and multibyte values stay private.
 
-Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated flags return 2. Usage hints go to stderr, separate from JSON output.
+Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated flags return 2. An unknown flag or MCP argument is named when it is a plain lowercase word, cut at `=`, so a value is never repeated. Usage hints go to stderr, separate from JSON output.
 
 1. **Rule #1:** run `blood guide` and `blood show <symbol>` before you write Blood code. Never guess Rust or Zig syntax.
 2. Follow [AGENTS.md](AGENTS.md). User guide: [README.md](README.md).
