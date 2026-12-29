@@ -223,6 +223,28 @@ priv fn check_canaries(b: Bench) -> Check needs { World } fails { std.sys.IoErro
     c.expect("the list is empty", o.code == 0 && o.out.contains("\"db\""))
     docker_names(b, mut c)?
     std.sys.Fs.make_dir_all("${b.root}/iac")?
+    // Use the same file for each audit so another finding cannot hide a missed credential.
+    let path = "${b.root}/iac/main.bicep"
+    std.sys.write_text(path, r#"var config = {
+  authType: 'managedidentity'
+  authenticationMode: 'ManagedIdentity'
+  publicNetworkAccess: 'Disabled'
+  keyVaultAccess: 'Disabled'
+  kind: 'SystemAssigned'
+  secretProvider: 'managedidentity'
+  secretAccess: 'Disabled'
+  accessKeyMode: 'SystemAssigned'
+  tokenAuth: 'Enabled'
+}"#)?
+    let modes = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "iac"])
+    c.watch(b, "Bicep modes", both(modes))
+    c.expect("Azure modes flagged", modes.code == 0 && modes.out.contains("\"files\":1") && modes.out.contains("\"findings\":[]"))
+    for pair in [("adminPassword", w.clone()), ("apiKey", d.clone()), ("url", "?sv=1&sig=$w"), ("conn", "Server=db;Password=$w;"), ("storage", "AccountKey=$d;")] {
+        std.sys.write_text(path, "var config = { ${pair.0}: '${pair.1}' }\n")?
+        let audit = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "iac"])
+        c.watch(b, "Bicep credential", both(audit))
+        c.expect("missed Bicep ${pair.0}", audit.code == 1 && audit.out.contains("\"rule\":\"hardcoded-secret\"") && audit.out.contains("\"at\":\"${pair.0}\""))
+    }
     std.sys.write_text("${b.root}/iac/main.bicep", "param adminPassword string = '$w'\nvar e = 'Server=$${h};Password=$w;$${concat('pwd=$w')}'\noutput conn string = 'AccountKey=$${st.listKeys().keys[0].value}$d'\nvar c = 'Server=x;Password=$w;'\nresource a 'T/x@1' = {\n  properties: {\n    apiKey: '$d'\n    s: [ { name: 'DB_PASSWORD', value: '$w' } ]\n    '$d': 1\n    minTlsVersion: '1.0'\n  }\n}\noutput token string = '$w'\n")?
     for form in ["--json", "--"] {
         let i = bcloud.app.run(settings(b), ["bicep", "audit", form.clone(), "iac"])

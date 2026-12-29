@@ -1,8 +1,8 @@
 namespace bcloud.app
 
-pub const VERSION: str = "2.5.0"
+pub const VERSION: str = "2.5.1"
 
-pub const HELP: str = r#"Use this instead of printing raw settings, psql output or Docker logs (bcloud 2.5.0).
+pub const HELP: str = r#"Use this instead of printing raw settings, psql output or Docker logs (bcloud 2.5.1).
   bcloud bicep audit . --json
   bcloud env-audit settings.json --require REGION --json
   bcloud pg query 'SELECT 1' --max-rows 1 --json

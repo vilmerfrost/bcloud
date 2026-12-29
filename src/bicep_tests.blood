@@ -84,20 +84,20 @@ test "bicep: only a rule that allows traffic in is open to the internet" {
         std.test.assert_eq("Allow Outbound $source", found(rule("Allow", "Outbound", line)), "")
         std.test.assert_eq("deny outbound $source", found(rule("deny", "outbound", line)), "")
     }
-    std.test.assert_eq("a private source", found(rule("Allow", "Inbound", "sourceAddressPrefix: '10.0.0.0/8'")), "")
+    std.test.assert_eq("a limited source", found(rule("Allow", "Inbound", "sourceAddressPrefix: '198.51.100.0/24'")), "")
     // Rules in one list do not lend each other their access or direction, whatever the order of the properties.
     let list = "var rules = [\n  { properties: { access: 'Deny', direction: 'Inbound', sourceAddressPrefix: '*' } }\n  { properties: { sourceAddressPrefix: '*', direction: 'Outbound', access: 'Allow' } }\n  { properties: { direction: 'Inbound', sourceAddressPrefix: '*', access: 'Allow' } }\n]\n"
     std.test.assert_eq("a list", found(list), "open-to-internet@4:sourceAddressPrefix")
 }
 
 test "bicep: a list of sources" {
-    for source in ["['*']", "['0.0.0.0/0']", "['Internet']", "[ '10.0.0.0/8', '*' ]", "[\n      ips[0]\n      '10.0.0.0/8'\n      '*'\n    ]"] {
+    for source in ["['*']", "['0.0.0.0/0']", "['Internet']", "[ '198.51.100.0/24', '*' ]", "[\n      ips[0]\n      '198.51.100.0/24'\n      '*'\n    ]"] {
         let line = "sourceAddressPrefixes: $source"
         std.test.assert_eq(source, found(rule("Allow", "Inbound", line)), "open-to-internet@3:sourceAddressPrefixes")
         std.test.assert_eq("Deny Inbound $source", found(rule("Deny", "Inbound", line)), "")
         std.test.assert_eq("Allow Outbound $source", found(rule("Allow", "Outbound", line)), "")
     }
-    for source in ["[]", "['10.0.0.0/8', '192.0.2.0/24']", "prefixes"] { std.test.assert_eq(source, found(rule("Allow", "Inbound", "sourceAddressPrefixes: $source")), "") }
+    for source in ["[]", "['198.51.100.0/24', '192.0.2.0/24']", "prefixes"] { std.test.assert_eq(source, found(rule("Allow", "Inbound", "sourceAddressPrefixes: $source")), "") }
 }
 
 const LISTED: [str; 11] = [
@@ -148,6 +148,33 @@ test "bicep: a secret in a text with an expression" {
         r#"'Bearer ${token}'"#, r#"'{"password": "${password}"}'"#, r#"'token: ${token}'"#, r#"'${a}-${b}'"#, r#"'Endpoint=sb://${ns}/;SharedAccessKeyName=Root;SharedAccessKey=${key}'"#,
         r#"'@Microsoft.KeyVault(SecretUri=${uri})'"#,
     ] { std.test.assert_eq(value, found("var c = $value\n"), "") }
+}
+
+test "bicep: Azure modes are not credentials" {
+    for mode in ["Disabled", "Enabled", "None", "managedidentity", "SystemAssigned", "UserAssigned", "KeyVault", "Entra", "AAD", "RBAC", "Default", "Auto", "True", "False", "Required", "Optional", "mAnAgEdIdEnTiTy"] {
+        std.test.assert_eq(mode, found("var secretProvider = '$mode'\nparam accessKeyMode = '$mode'\nvar x = { tokenAuth: '$mode' }\n"), "")
+    }
+    for blank in ["", "  ", "null", "placeholder", "<password>", "<your-api-key>", "[REDACTED]", "****"] {
+        std.test.assert_eq(blank, found("var adminPassword = '$blank'\nvar x = { name: 'DB_PASSWORD', value: '$blank' }\n"), "")
+    }
+    std.test.assert_eq("other rules", found("var x = { publicNetworkAccess: 'Enabled', sslEnforcement: 'Disabled' }\n"), "public-network-access@1:publicNetworkAccess https-not-enforced@1:sslEnforcement")
+    std.test.assert_eq("mode label", found("var x = { name: 'SECRET_PROVIDER', value: 'ManagedIdentity' }\n"), "")
+}
+
+test "bicep: credential evidence survives Azure mode filtering" {
+    for pair in [
+        ("adminPassword", "Disabled!"), ("apiKey", "short"), ("token", "Auto123"), ("secretProvider", "managedidentity-extra"),
+        ("password", "Default"), ("accessToken", "Optional"), ("apiKey", "None"),
+        ("authType", "Server=db;Password=Disabled;"), ("kind", "AccountKey=Enabled;"), ("url", "?sv=1&sig=Auto"),
+        ("header", "eyJhbGciOiJub25lIn0.e30.example"), ("note", "a1B2c3D4e5F6g7H8i9J0k1L2"),
+        ("hex", "0123456789abcdef0123456789abcdef"),
+    ] {
+        std.test.assert_eq(pair.0, found("var x = { ${pair.0}: '${pair.1}' }\n"), "hardcoded-secret@1:${pair.0}")
+        std.test.assert_eq(pair.0, found("var ${pair.0} = '${pair.1}'\n"), "hardcoded-secret@1:${pair.0}")
+    }
+    std.test.assert_eq("secure default", found("@secure()\nparam mode string = 'Default'\n"), "hardcoded-secret@2:mode")
+    std.test.assert_eq("credential label", found("var x = { name: 'DB_PASSWORD', value: 'Default' }\n"), "hardcoded-secret@1:value")
+    std.test.assert_eq("adjacent settings", found("var x = [{ name: 'SECRET_PROVIDER', value: 'Disabled' }, { name: 'DB_PASSWORD', value: 'short' }]\n"), "hardcoded-secret@1:value")
 }
 
 test "bicep: deep and long input ends" {

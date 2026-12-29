@@ -146,7 +146,7 @@ const SECRET_FIELDS: [str; 7] = ["accountkey=", "sharedaccesskey=", "password=",
 priv fn is_secret_text(s: str) -> bool {
     let small = bcloud.names.lower(s)
     for field in SECRET_FIELDS { if small.contains(field) { return true } }
-    bcloud.clean.text(s) != s
+    bcloud.clean.text(s) != s || bcloud.clean.is_random_token(s)
 }
 
 /// The same for a piece of a text with `${...}`. In `Password=${x}` the value is not written into the file, so a field
@@ -166,7 +166,7 @@ priv fn is_secret_piece(s: str) -> bool {
     let to = s.len()
     while to > 0 && (s.byte(to - 1) == '"' || s.byte(to - 1) == '\'' || s.byte(to - 1) <= ' ') { to -= 1 }
     let piece = s[0..to].clone()
-    bcloud.clean.text(piece) != piece
+    bcloud.clean.text(piece) != piece || bcloud.clean.is_random_token(piece)
 }
 
 /// Whether a text with `${...}` has a secret written into it, in the text itself or in a text inside the `${...}`.
@@ -186,8 +186,23 @@ priv fn lists_secrets(x: Lexed, k: u64) -> bool {
     false
 }
 
-/// A value that is only a word for "none".
-priv fn is_blank(s: str) -> bool { s.trim() == "" || s.trim() == "null" }
+/// Match only the entire literal. An enum inside a connection string or token offers no exemption.
+priv fn is_setting(s: str, name: str, explicit: bool) -> bool {
+    let value = s.trim()
+    if value.len() > 16 { return false }
+    let small = bcloud.names.lower(value)
+    if bcloud.names.one_of(small, [
+        "", "null", "placeholder", "<placeholder>", "<password>", "<secret>", "<token>", "<api-key>", "<your-api-key>",
+        "<your-password>", "<your-secret>", "<your-token>", "[redacted]", "****", "********",
+    ]) { return true }
+    if explicit || !bcloud.names.one_of(small, [
+        "disabled", "enabled", "none", "managedidentity", "systemassigned", "userassigned", "keyvault", "entra",
+        "aad", "rbac", "default", "auto", "true", "false", "required", "optional",
+    ]) { return false }
+    // A weak password can itself be "Default". Keep direct credential fields distinct from tokenAuth or secretAccess.
+    let words = bcloud.names.words(name)
+    words.len() == 0 || !bcloud.names.one_of(words[words.len() - 1], ["password", "passwd", "pwd", "passphrase", "token", "key", "apikey", "secret"])
+}
 
 /// Properties about secrets that hold names, addresses or switches.
 priv fn is_about(name: str) -> bool {
@@ -322,7 +337,7 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
             let secret = secure || (bcloud.names.is_sensitive(name, []) && !is_about(name))
             let has = is(toks[k], .Punct, "=")
             let v = toks[skip_lines(toks, k + 1)]
-            if has && v.kind == T.Text && ((v.fixed && !is_blank(v.text) && (secret || is_secret_text(v.text))) || embeds_secret(all_, v)) {
+            if has && v.kind == T.Text && ((v.fixed && !is_setting(v.text, name, secure) && (secret || is_secret_text(v.text))) || embeds_secret(all_, v)) {
                 out.findings.push(Finding { rule: "hardcoded-secret", severity: .High, file: file.clone(), line: v.line, name })
             } else if t.text == "param" && secret && !secure && is(toks[i + 2], .Name, "string") {
                 out.findings.push(Finding { rule: "param-not-secure", severity: .Medium, file: file.clone(), line: t.line, name })
@@ -354,9 +369,11 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
             let v = toks[i + 2]
             let name = if bcloud.env.is_key_name(t.text) { t.text.clone() } else { "(unusual name)" }
             let more = is(toks[i + 3], .Punct, "?")
-            if v.kind == T.Text && v.fixed && !is_blank(v.text) && !more {
+            if v.kind == T.Text && v.fixed && !more {
                 let secret = bcloud.names.is_sensitive(t.text, []) && !is_about(t.text)
-                if secret || is_secret_text(v.text) || (bcloud.names.lower(t.text) == "value" && labelled(toks, i)) {
+                let label = if bcloud.names.lower(t.text) == "value" { secret_label(toks, i) } else { "" }
+                let field = if label == "" { t.text } else { label }
+                if !is_setting(v.text, field, false) && (secret || label != "" || is_secret_text(v.text)) {
                     out.findings.push(Finding { rule: "hardcoded-secret", severity: .High, file: file.clone(), line: v.line, name: name.clone() })
                 }
             }
@@ -385,14 +402,15 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
 }
 
 /// App settings: `{ name: 'DB_PASSWORD', value: '...' }`, with the name on this line or the ones around it.
-priv fn labelled(toks: Vec<Tok>, i: u64) -> bool {
-    let from = if i > 8 { i - 8 } else { 0 }
+priv fn secret_label(toks: Vec<Tok>, i: u64) -> str {
+    // Start inside this object, even when a sibling ends within the lookback window.
+    let from = i
+    while from > 0 && i - from < 8 && !is(toks[from - 1], .Punct, "{") && !is(toks[from - 1], .Punct, "}") { from -= 1 }
     for k in from..std.num.min(i + 10, toks.len() - 2) {
-        if k < i && is(toks[k], .Punct, "}") { return false }
-        if is(toks[k], .Name, "name") && is(toks[k + 1], .Punct, ":") && toks[k + 2].kind == T.Text && bcloud.names.is_sensitive(toks[k + 2].text, []) { return true }
-        if k > i && is(toks[k], .Punct, "}") { return false }
+        if is(toks[k], .Punct, "}") || is(toks[k], .Punct, "{") { break }
+        if (is(toks[k], .Name, "name") || is(toks[k], .Text, "name")) && is(toks[k + 1], .Punct, ":") && toks[k + 2].kind == T.Text && bcloud.names.is_sensitive(toks[k + 2].text, []) { return toks[k + 2].text.clone() }
     }
-    false
+    ""
 }
 
 /// Counts what was not read, and keeps each reason once.

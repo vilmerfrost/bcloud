@@ -1,4 +1,4 @@
-# bcloud v2.5.0
+# bcloud v2.5.1
 
 ## Quick start for agents
 
@@ -42,6 +42,12 @@ id | comment | password_hash
 or found something, `2` wrong usage. `BCLOUD_OFF=1` returns disabled inspection results. MCP tool calls report disabled. Help, version and torture checks remain available.
 
 The connection URL is not accepted on the command line, where other users of the machine can read it.
+
+The Bicep audit ignores empty values, common placeholders and whole Azure modes such as `ManagedIdentity`,
+`SystemAssigned`, `Disabled` and `Enabled`, regardless of case. A mode word in a direct credential field such as
+`adminPassword`, a secret app setting or an `@secure()` default still counts as a credential. The audit also reports signed URLs,
+connection strings with keys or passwords, and random-looking tokens. `publicNetworkAccess: 'Enabled'` still raises
+`public-network-access`.
 
 ## Why it does not leak
 
@@ -105,8 +111,8 @@ Tools: `bcloud_env_audit`, `bcloud_pg_query`, `bcloud_pg_schema`, `bcloud_docker
   from a parameter is not reported.
 - **An `.env` value ends with its line,** unless a quote is open. A backslash at the end belongs to the value, as in
   `WINDIR=C:\demo\`, and does not join the next line to it.
-- **Pre-alpha cryptography.** SCRAM uses `std.crypto` of Blood, which is not audited. Windows is not supported, and Linux has
-  not been tested yet.
+- **Pre-alpha cryptography.** SCRAM uses Blood's unaudited `std.crypto`. The test suite runs on macOS arm64 and Linux x86_64.
+  Windows is unsupported.
 
 ## Local telemetry
 

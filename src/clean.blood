@@ -90,6 +90,19 @@ pub fn looks_random(s: str, strict: bool) -> bool {
     entropy(s) >= 3.0
 }
 
+/// A whole opaque literal. Do not score paths, prose or structured values as one token.
+pub fn is_random_token(s: str) -> bool {
+    if s.len() < 20 { return false }
+    let hex = s.len() >= 32
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_token_byte(b) { return false }
+        let lower = std.text.ascii_lower(b)
+        if !std.text.is_ascii_digit(b) && (lower < 'a' || lower > 'f') { hex = false }
+    }
+    looks_random(s, hex)
+}
+
 /// Replaces the random looking runs of a text.
 pub fn mask_random(s: str, strict: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
