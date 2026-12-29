@@ -64,6 +64,35 @@ test "bicep: any cut of a file ends" {
     }
 }
 
+test "bicep: app setting metadata, slots and output literals" {
+    for label in ["SECRET_URI", "SECRET_NAME", "TOKEN_ISSUER_URL"] {
+        assert found("var x = [{ name: '$label', value: 'https://vault.example.com/secrets/db' }]\n") == ""
+    }
+    assert found("var x = [{ name: 'DB_PASSWORD',\n slotSetting: false,\n value: 'short' }]\n") == "hardcoded-secret@3:value"
+    assert found("var x = [{ value: 'short',\n slotSetting: false,\n name: 'DB_PASSWORD' }]\n") == "hardcoded-secret@1:value"
+    assert found("@secure()\noutput adminPassword string = 'short'\n") == "hardcoded-secret@2:adminPassword"
+    assert found("@secure()\noutput key string = source\n") == ""
+}
+
+test "bicep: a vanished child is counted and the requested root still fails" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcloud-walk-")?
+        defer tmp.close()?
+        let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
+        walk(tmp.path(), "missing", 1, mut r)?
+        assert r.skipped == 1 && r.skipped_why.len() == 1
+        assert (try audit(tmp.path(), "missing")) is .Err(_)
+        for dir in SKIP {
+            let path = tmp.join(dir)?
+            std.sys.Fs.make_dir_all(path)?
+            std.sys.write_text("$path/ignored.bicep", "var password = 'bad'")?
+        }
+        std.sys.write_text(tmp.join("main.bicep")?, "var ok = 1")?
+        let kept = audit(tmp.path(), ".")?
+        assert kept.files == 1 && kept.findings.is_empty()
+    }
+}
+
 priv fn found(text: str) -> str {
     let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
     scan_text("main.bicep", text, mut r)

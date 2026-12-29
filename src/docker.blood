@@ -9,7 +9,7 @@ pub struct DockerError { pub code: str, pub why: str }
 @derive(Eq)
 pub enum Endpoint { Socket { path: str }, Tcp { host: str, port: u16 } }
 
-const API: str = "/v1.41"
+const API: str = "/v1.44"
 const MAX_REPLY: u64 = 8_388_608
 const LIMIT_SECONDS: i64 = 20
 const MAX_TAIL: u64 = 2000
@@ -69,8 +69,10 @@ priv fn dial(at: Endpoint) -> std.os.Fd needs { std.sys.Dns, std.sys.Net, std.sy
     match at {
         .Socket { path } => std.sys.Unix.connect(path) catch { std.sys.IoError { .. } => fail DockerError { code: "docker", why: "no Docker daemon answers on this machine" } },
         .Tcp { host, port } => {
-            let .Some(to) = bcloud.pg.address(host, port) else { fail DockerError { code: "docker", why: "the Docker host has no address" } }
-            std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { std.sys.IoError { .. } => fail DockerError { code: "docker", why: "no Docker daemon answers there" } }
+            let targets = bcloud.pg.addresses(host, port)
+            if targets.len() == 0 { fail DockerError { code: "docker", why: "the Docker host has no address" } }
+            let .Some(fd) = bcloud.pg.dial_tcp(targets, 5) else { fail DockerError { code: "docker", why: "no Docker daemon answers there" } }
+            move fd
         }
     }
 }
@@ -114,11 +116,20 @@ priv fn get_now(ends: Vec<Endpoint>, path: str) -> Vec<u8> needs { std.sys.Dns, 
         break
     }
     if !linked { fail DockerError { code: "docker", why } }
-    let raw = rx.view_of()
+    response(rx.view_of())?
+}
+
+priv fn response(raw: [u8]) -> Vec<u8> fails { DockerError } {
     let split = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
-    if split == raw.len() || raw.len() < 12 { fail broken() }
+    if split == raw.len() || split < 12 { fail broken() }
+    if !std.bytes.eq(raw[0..9], "HTTP/1.1 ") && !std.bytes.eq(raw[0..9], "HTTP/1.0 ") { fail broken() }
+    let status: u64 = 0
+    for i in 9..12 {
+        if !std.text.is_ascii_digit(raw[i]) { fail broken() }
+        status = status * 10 + (raw[i] - '0').to_u64()
+    }
+    if split > 12 && raw[12] != ' ' && raw[12] != '\r' { fail broken() }
     let head = bcloud.names.lower(std.text.from_utf8_lossy(raw[0..split]))
-    let status = std.num.parse_u64(head[9..head.floor_char_boundary(12)].clone()) ?? 0
     if status == 404 { fail DockerError { code: "docker", why: "there is no such container" } }
     if status != 200 { fail DockerError { code: "docker", why: "the Docker daemon answered with status $status" } }
     let body = raw[split + 4..]
@@ -139,20 +150,16 @@ priv fn get_json(ends: Vec<Endpoint>, path: str) -> std.json.Value needs { std.s
 
 // ---- What comes out
 
-/// The value at a path of keys, or null.
-priv fn dig(v: std.json.Value, path: [str]) -> std.json.Value {
-    let cur = v.clone()
-    for key in path {
-        let next = std.json.Value.Null
-        if cur.get_view(key) is .Some(x) { next = x.to_owned() }
-        cur = next
-    }
-    cur
+/// Borrow the leaf without copying the container or any intermediate object.
+priv fn dig(v: std.json.Value, path: [str]) -> Option<view std.json.Value> {
+    let .Some(x) = v.get_view(path[0]) else { return .None }
+    if path.len() == 1 { return .Some(x) }
+    dig(x, path[1..])
 }
 
 /// The text at a path of keys, cleaned; empty when there is none.
 priv fn text_of(v: std.json.Value, path: [str]) -> str {
-    let cur = dig(v, path)
+    let .Some(cur) = dig(v, path) else { return "" }
     if cur.as_str() is .Some(s) { return bcloud.clean.one_line(bcloud.clean.text(s)) }
     if cur.as_bool() is .Some(b) { return "$b" }
     if cur.as_i64() is .Some(n) { return "$n" }
@@ -195,7 +202,7 @@ pub struct Details {
 }
 
 priv fn strings(v: std.json.Value, path: [str]) -> Vec<str> {
-    let cur = dig(v, path)
+    let .Some(cur) = dig(v, path) else { return [] }
     let out: Vec<str> = []
     if cur.is_array() { for i in 0..cur.len() { if cur.at_view(i) is .Some(x) { out.push(x.as_str() ?? "") } } }
     out
@@ -231,13 +238,17 @@ pub fn inspect(ends: Vec<Endpoint>, container: str) -> Details needs { std.sys.D
 /// The password in `scheme://user:password@host`, as it stands and decoded.
 priv fn url_passwords(s: str, mut out: Vec<str>) {
     let start = s.find("://") catch { NotFound { .. } => return }
-    let rest = s[start + 3..].clone()
+    let from = start + 3
     let last: Option<u64> = .None
-    for i in 0..rest.len() { if rest.byte(i) == '@' { last = .Some(i) } }
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' { break }
+        if b == '@' { last = .Some(i) }
+    }
     let .Some(end) = last else { return }
-    let at = std.text.find_byte_in(rest, 0, end, ':')
+    let at = std.text.find_byte_in(s, from, end, ':')
     if at >= end { return }
-    let raw = rest[at + 1..end].clone()
+    let raw = s[at + 1..end].clone()
     if (try std.enc.percent_decode_bytes(std.bytes.of_str(raw))) is .Ok(plain) { out.push(std.text.from_utf8_lossy(plain)) }
     out.push(raw)
 }
@@ -250,6 +261,7 @@ priv fn known_secrets(v: std.json.Value) -> Vec<str> {
     let args = strings(v, ["Config", "Entrypoint"])
     for a in strings(v, ["Config", "Cmd"]) { args.push(a.clone()) }
     for i in 0..args.len() {
+        url_passwords(args[i], mut found)
         let bare = args[i].clone()
         while bare.starts_with("-") { bare = bare[1..].clone() }
         if bare.contains("=") { pairs.push(bare) } else if i + 1 < args.len() && args[i].starts_with("-") { pairs.push("$bare=${args[i + 1]}") }
@@ -261,14 +273,14 @@ priv fn known_secrets(v: std.json.Value) -> Vec<str> {
         url_passwords(value, mut found)
         if bcloud.names.is_sensitive(p[0..eq].clone(), []) { found.push(value) }
     }
-    let out: Vec<str> = []
+    let out: std.Set<str> = std.Set.new()
     for s in found {
         if s.len() < 4 { continue }
-        out.push(std.enc.base64_str(std.bytes.of_str(s), std.enc.Base64.Standard).replace("=", ""))
-        for line in s.split("\n") { if line.trim().len() >= 4 { out.push(line.trim()) } }
-        out.push(s.clone())
+        let _ = out.insert(std.enc.base64_str(std.bytes.of_str(s), std.enc.Base64.Standard).replace("=", ""))
+        for line in s.split("\n") { if line.trim().len() >= 4 { let _ = out.insert(line.trim()) } }
+        let _ = out.insert(s.clone())
     }
-    out
+    out.items()
 }
 
 /// Takes the 8-byte headers out that part stdout from stderr.
@@ -342,10 +354,10 @@ test "docker: which daemon" {
 
 test "docker: a host by name" {
     provide { std.sys.Dns = bcloud.mock.Names } {
-        assert bcloud.pg.address("LocalHost", 2375) is .Some(a) && "$a" == "127.0.0.1:2375"
-        assert bcloud.pg.address("198.51.100.10", 2375) is .Some(b) && "$b" == "198.51.100.10:2375"
-        assert bcloud.pg.address("build.example.com", 2375) is .Some(c) && "$c" == "127.0.0.1:2375"
-        assert bcloud.pg.address("gone.example.com", 2375) is .None
+        assert bcloud.pg.addresses("LocalHost", 2375) == [std.sys.SocketAddr.localhost(2375)]
+        assert bcloud.pg.addresses("198.51.100.10", 2375) == [std.sys.SocketAddr.parse_ip("198.51.100.10", 2375)?]
+        assert bcloud.pg.addresses("build.example.com", 2375) == [std.sys.SocketAddr.parse_ip("::1", 2375)?, std.sys.SocketAddr.localhost(2375)]
+        assert bcloud.pg.addresses("gone.example.com", 2375).len() == 0
     }
 }
 
@@ -362,4 +374,23 @@ test "docker: chunks, streams and terminal codes" {
     assert std.text.from_utf8_lossy(demux("\x01\0\0\0\0\0\0\x02hi\x02\0\0\0\0\0\0\x01!")?) == "hi!"
     assert try { let _ = demux(b"\x01\0\0\0\xff\xff\xff\xffhi")?; false } catch { DockerError { .. } => true }
     assert plain("pass\x1b[31mword=\x1b[0mx\r\n\x1b]0;t\x07y") == "password=x\ny"
+}
+
+test "docker: short and non-ASCII status lines fail without slicing text" {
+    for h in ["", "HTTP", "HTTP/1.1 ", "HTTP/1.1 20", "HTTP/1.1 2000", "HTTP/1.1 café", "éééééé", "HTTP/1.1 2\r\nX: y"] {
+        assert (try response("$h\r\n\r\n0123456789")) is .Err(_)
+    }
+    assert std.bytes.eq(response("HTTP/1.0 200\r\n\r\nok")?, "ok")
+    assert API == "/v1.44"
+}
+
+test "docker: borrow leaves and mask each password once" {
+    let v = std.json.Value.parse(r#"{"Config":{"Env":["URL=https://u:oneword@host/@scope","DB_PASSWORD=oneword"],"Cmd":["postgres://u:two%77ord@host?mail=a@b"],"Entrypoint":["https://u:threeword@host#@"]}}"#)?
+    assert dig(v, ["Config", "Missing"]) is .None
+    assert text_of(v, ["Config", "Cmd"]) == ""
+    let secrets = known_secrets(v)
+    for value in ["oneword", "two%77ord", "twoword", "threeword"] {
+        assert secrets.contains(value)
+        assert [x.clone() for x in secrets if x == value].len() == 1
+    }
 }

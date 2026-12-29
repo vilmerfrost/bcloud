@@ -14,33 +14,37 @@ const MAX_ITERATIONS: u64 = 1_000_000
 priv struct Frame { tag: u8, body: Vec<u8> }
 
 /// What a connection has received and not used yet.
-priv struct Inbox { rx: std.bytes.Bytes, seen: u64, limit: u64 }
+priv struct Inbox { rx: std.bytes.Bytes, pos: u64 = 0, seen: u64, limit: u64 }
 priv fn new_inbox() -> Inbox { Inbox { rx: std.bytes.Bytes.new(), seen: 0, limit: MAX_LOGIN_FRAME } }
 
 priv fn broken(why: str) -> PgError { PgError { code: "protocol", why: why.clone() } }
 priv fn lost() -> PgError { PgError { code: "connection", why: "the connection to the server broke" } }
 
 priv fn fill(fd: std.os.Fd, mut inbox: Inbox, n: u64) needs { std.sys.Net } fails { PgError } {
-    while inbox.rx.len() < n {
-        let want = std.num.min(n - inbox.rx.len(), 65_536)
-        let got = std.sys.Net.recv_upto(fd, mut inbox.rx, want) catch { std.sys.IoError { .. } => fail lost() }
+    while inbox.rx.len() - inbox.pos < n {
+        // Compact only on refill. Small frames already in the buffer need no moves.
+        if inbox.pos == inbox.rx.len() || inbox.pos >= 32_768 {
+            inbox.rx.consume(inbox.pos)
+            inbox.pos = 0
+        }
+        let got = std.sys.Net.recv_upto(fd, mut inbox.rx, 65_536) catch { std.sys.IoError { .. } => fail lost() }
         if got == 0 { fail lost() }
     }
 }
 
 priv fn receive(fd: std.os.Fd, mut inbox: Inbox) -> Frame needs { std.sys.Net } fails { PgError } {
     fill(fd, mut inbox, 5)?
-    let r = std.bytes.Reader.new(inbox.rx.view_of())
+    let r = std.bytes.Reader.new(inbox.rx.view_of()[inbox.pos..])
     let tag = r.u8() ?? 0
     let len = (r.u32_be() ?? 0).to_u64()
     if len < 4 || len - 4 > inbox.limit { fail broken("the server sent a frame with an impossible length") }
     inbox.seen += len + 1
     if inbox.seen > MAX_SESSION { fail PgError { code: "too_large", why: "the server sent more than 64 MiB; ask for less" } }
-    inbox.rx.consume(5)
+    inbox.pos += 5
     let size = len - 4
     fill(fd, mut inbox, size)?
-    let body = inbox.rx.view_of()[0..size].to_vec()
-    inbox.rx.consume(size)
+    let body = inbox.rx.view_of()[inbox.pos..inbox.pos + size].to_vec()
+    inbox.pos += size
     Frame { tag, body }
 }
 
@@ -215,4 +219,24 @@ test "pg: SCRAM-SHA-256 as in RFC 7677" {
     let made = scram_proof("pencil", salt, 4096, message)?
     std.test.assert_eq("proof", made.proof, "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
     std.test.assert_eq("signature", made.signature, "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+}
+
+test "pg: buffered frames keep the tail, including a partial header across compaction" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let inbox = new_inbox()
+        for _ in 0..6000 { inbox.rx.push_bytes(b"D\0\0\0\x05a") }
+        inbox.rx.push_bytes(b"Z\0")
+        std.sys.Net.send(server, b"\0\0\x05TC\0\0\0\x04")?
+        for _ in 0..6000 { assert receive(client, mut inbox)?.tag == 'D' }
+        assert inbox.pos == 36_000 && inbox.rx.len() == 36_002
+        let z = receive(client, mut inbox)?
+        assert z.tag == 'Z' && std.bytes.eq(z.body, "T")
+        assert receive(client, mut inbox)?.tag == 'C' && inbox.seen == 36_011
+    }
 }

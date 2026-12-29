@@ -19,7 +19,7 @@ priv struct Field { name: str, table: u32, attnum: i16, kind: u32 }
 priv struct Known { attnum: i64, name: str, secret: bool }
 /// A table or view with its columns, read once in a session.
 priv struct Relation { oid: u32, columns: Vec<Known> }
-priv struct Session { inbox: Inbox, relations: Vec<Relation>, extra: Vec<str> }
+priv struct Session { inbox: Inbox, reused_unnamed: bool = false, relations: Vec<Relation>, extra: Vec<str> }
 
 const NUMBERS: [u32; 6] = [20, 21, 23, 700, 701, 1700]
 const BYTEA: u32 = 17
@@ -95,12 +95,15 @@ priv fn collect(fd: std.os.Fd, mut s: Session) -> Reply needs { std.sys.Net } fa
 
 /// Runs a statement of ours. `sql` holds nothing from outside but numbers and names that the lexer let through.
 priv fn ask(fd: std.os.Fd, mut s: Session, sql: str) -> Vec<Vec<Option<str>>> needs { std.sys.Net } fails { PgError } {
+    // A Simple Query discards any unnamed prepared statement.
+    s.reused_unnamed = true
     send_text(fd, 'Q', sql)?
     collect(fd, mut s)?.rows
 }
 
 /// Lets the server parse a statement without running it, and gives the origin of each output column.
 priv fn describe(fd: std.os.Fd, mut s: Session, sql: str) -> Vec<Field> needs { std.sys.Net } fails { PgError } {
+    s.reused_unnamed = true
     let parse = std.bytes.Bytes.new()
     parse.push_byte(0)
     parse.push_str(sql)
@@ -347,11 +350,13 @@ priv fn run_plan(fd: std.os.Fd, mut s: Session, plan: bcloud.sql.Plan, max_rows:
     // From here on the tables are locked against changes of their columns until the end of the transaction.
     let list = describe(fd, mut s, plan.sql)?
     if list.len() == 0 { fail broken("the server did not describe the answer") }
+    s.reused_unnamed = false
     let columns = judge(fd, mut s, plan, list)?
-    // `judge` may have used the unnamed statement for a view.
-    let again = describe(fd, mut s, plan.sql)?
-    if again.len() != list.len() { fail broken("the answer changed its columns") }
-    for i in 0..list.len() { if again[i].table != list[i].table || again[i].attnum != list[i].attnum || again[i].kind != list[i].kind { fail broken("the answer changed its columns") } }
+    if s.reused_unnamed {
+        let again = describe(fd, mut s, plan.sql)?
+        if again.len() != list.len() { fail broken("the answer changed its columns") }
+        for i in 0..list.len() { if again[i].table != list[i].table || again[i].attnum != list[i].attnum || again[i].kind != list[i].kind { fail broken("the answer changed its columns") } }
+    }
     send(fd, 'B', b"\0\0\0\0\0\0\0\0")?
     let run = std.bytes.Bytes.new()
     run.push_byte(0)
@@ -362,18 +367,31 @@ priv fn run_plan(fd: std.os.Fd, mut s: Session, plan: bcloud.sql.Plan, max_rows:
     present(plan, s.extra, move columns, list, move reply)?
 }
 
-/// The address of a host by name or number, for the Docker client too. `localhost` never leaves this machine.
-pub fn address(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
-    if bcloud.names.lower(host) == "localhost" { return .Some(std.sys.SocketAddr.localhost(port)) }
-    match try std.sys.SocketAddr.parse_ip(host, port) { .Ok(a) => { return .Some(a) }, .Err(_) => () }
-    let .Ok(found) = try std.sys.Dns.resolve(host) else { return .None }
-    if found.len() == 0 { return .None }
-    match try std.sys.SocketAddr.parse_ip(found[0], port) { .Ok(a) => .Some(a), .Err(_) => .None }
+/// Try each resolved address in order. Keep localhost on loopback even with a custom resolver.
+pub fn addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if bcloud.names.lower(host) == "localhost" { return [std.sys.SocketAddr.localhost(port)] }
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(a) { return [a] }
+    let .Ok(found) = try std.sys.Dns.resolve(host) else { return [] }
+    let out: Vec<std.sys.SocketAddr> = []
+    for ip in found { if (try std.sys.SocketAddr.parse_ip(ip, port)) is .Ok(a) { out.push(a) } }
+    out
+}
+
+pub fn dial_tcp(targets: Vec<std.sys.SocketAddr>, seconds: i64) -> Option<std.os.Fd> needs { std.sys.Net } {
+    for to in targets {
+        match try std.sys.Net.connect(to, .Some(std.os.Timespec { sec: seconds, nsec: 0 })) {
+            .Ok(fd) => { return .Some(move fd) },
+            .Err(_) => continue,
+        }
+    }
+    .None
 }
 
 priv fn connect(dsn: Dsn) -> std.os.Fd needs { std.sys.Dns, std.sys.Net } fails { PgError } {
-    let .Some(to) = address(dsn.host, dsn.port) else { fail PgError { code: "connection", why: "the database host has no address" } }
-    std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch { std.sys.IoError { .. } => fail PgError { code: "connection", why: "no database answers there" } }
+    let targets = addresses(dsn.host, dsn.port)
+    if targets.len() == 0 { fail PgError { code: "connection", why: "the database host has no address" } }
+    let .Some(fd) = dial_tcp(targets, 10) else { fail PgError { code: "connection", why: "no database answers there" } }
+    move fd
 }
 
 priv fn session(cfg: bcloud.config.Config) -> Session { Session { inbox: new_inbox(), relations: [], extra: cfg.sensitive_columns.clone() } }

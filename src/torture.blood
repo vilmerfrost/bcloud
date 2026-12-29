@@ -179,6 +179,77 @@ priv fn docker_names(b: Bench, mut c: Check) needs { World } fails { std.sys.IoE
     }
 }
 
+priv fn docker_probes(b: Bench, mut c: Check) needs { World } fails { std.sys.IoError } {
+    let w = b.word.clone()
+    // Each run has exactly one source for the plain word in the log.
+    for field in [
+        "\"Env\":[\"URL=postgres://u:$w@db/app?mail=ops@example.com\"]",
+        "\"Env\":[\"URL=https://u:$w@registry/@scope/pkg\"]",
+        "\"Cmd\":[\"dump\",\"postgres://u:$w@db/app\"]",
+        "\"Entrypoint\":[\"https://u:$w@db#@ref\"]",
+    ] {
+        let o = with_docker(b, 2, "{\"Config\":{$field}}", frames("using $w now"), ["docker","logs","db","--tail=50"])?
+        c.watch(b, "URL in container configuration", both(o))
+        c.expect("URL password was not masked", o.code == 0 && o.out.contains("using [REDACTED] now"))
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let s = settings(b)
+    s.docker_host = "127.0.0.1:$port"
+    let config = "{\"Config\":{\"Env\":[\"DB_PASSWORD=$w\",\"DB_PASSWORD=$w\"]}}"
+    let log = frames("ready $w ${b.dense}\n".repeat(300))
+    scope {
+        let server = fork { bcloud.mock.docker(listener, 5, "[]", config, log) }
+        for item in [("inspect","{\"container\":\"short\"}"), ("inspect","{\"container\":\"db\"}"), ("logs","{\"container\":\"db\",\"tail\":null}"), ("ps","{\"all\":null}")] {
+            let frame_ = "{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_docker_${item.0}\",\"arguments\":${item.1}}}"
+            let a = bcloud.mcp.handle(s, frame_) ?? ""
+            c.watch(b, "Docker MCP", a)
+            if item.1.contains("short") { c.expect("short Docker header accepted", a.contains("\"isError\":true") && a.contains("docker")) }
+            else {
+                c.expect("Docker MCP failed", a.contains("\"isError\":false"))
+                if item.0 == "inspect" { c.expect("missing environment names", a.contains("env_keys") && a.contains("DB_PASSWORD")) }
+                if item.0 == "logs" { c.expect("MCP lost log lines", a.contains("ready [REDACTED] [REDACTED]")) }
+            }
+        }
+        release(port, 5)
+        std.tasks.Task.join_ok(move server)
+    }
+}
+
+/// Model a directory that disappeared between listing its parent and resolving the child.
+priv layer Vanished: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let entries = std.sys.Fs.list(dir)?
+        entries.push(std.sys.DirEntry { name: "absent", kind: .Dir })
+        entries
+    }
+    ..
+}
+
+priv fn file_probes(b: Bench, mut c: Check) needs { World } fails { std.sys.IoError } {
+    let root = b.root.clone()
+    let s = settings(b)
+    std.sys.write_text("$root/quoted.yaml", "API_KEY: \"\"\nSECRET: ''\nURL: '${b.word}'")?
+    let y = bcloud.app.run(s, ["--root=$root", "--json", "env-audit", "quoted.yaml", "--require=API_KEY,SECRET,API_KEY"])
+    c.watch(b, "empty YAML keys", both(y))
+    c.expect("quoted empties passed", y.code == 1 && y.out.contains("\"missing\":[\"API_KEY\",\"SECRET\"]"))
+    std.sys.write_text("$root/duplicate.json", "{\"A\":\"\",\"A\":\"${b.word}\",\"B\":\"${b.word}\",\"B\":\"\"}")?
+    let j = bcloud.app.run(s, ["env-audit","duplicate.json","--require=A,B","--json"])
+    c.watch(b, "duplicate JSON names", both(j))
+    c.expect("duplicate JSON lost a value", j.code == 0 && j.out.contains("\"doubled\":[]") && j.out.split("\"empty\":true").len() == 3)
+    let lines = std.bytes.Bytes.new()
+    for i in 0..10_000 { lines.push_str("KEY_$i=${b.word}\n") }
+    std.sys.write_text("$root/many.env", std.text.from_utf8_lossy(lines.view_of()))?
+    let many = bcloud.app.run(s, ["env-audit","many.env","--example=many.env","--json"])
+    c.watch(b, "large example", both(many))
+    c.expect("large example missed keys", many.code == 0 && many.out.contains("KEY_9999") && many.out.contains("\"missing\":[]"))
+    let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bcloud_env_audit","arguments":{"file":"quoted.yaml","require":null,"example":null}}}"#
+    let answer = bcloud.mcp.handle(s, call) ?? ""
+    c.watch(b, "optional nulls", answer)
+    c.expect("null was not omitted", answer.contains("\"isError\":false") && answer.contains("API_KEY"))
+}
+
 priv fn check_canaries(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
     let c = new_check("planted secrets in files, rows, errors and logs")
     let w = b.word.clone()
@@ -222,6 +293,8 @@ priv fn check_canaries(b: Bench) -> Check needs { World } fails { std.sys.IoErro
     c.watch(b, "the list", both(o))
     c.expect("the list is empty", o.code == 0 && o.out.contains("\"db\""))
     docker_names(b, mut c)?
+    docker_probes(b, mut c)?
+    file_probes(b, mut c)?
     std.sys.Fs.make_dir_all("${b.root}/iac")?
     // Use the same file for each audit so another finding cannot hide a missed credential.
     let path = "${b.root}/iac/main.bicep"
@@ -236,9 +309,31 @@ priv fn check_canaries(b: Bench) -> Check needs { World } fails { std.sys.IoErro
   accessKeyMode: 'SystemAssigned'
   tokenAuth: 'Enabled'
 }"#)?
+    for dir in [".venv","venv","target","__pycache__",".terraform",".next",".cache"] {
+        let folder = "${b.root}/iac/$dir"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/ignore.bicep", "var password = '$w'")?
+    }
+    provide { Vanished } {
+        let a = bcloud.app.run(settings(b), ["bicep","audit","iac","--json"])
+        c.watch(b, "vanished directory", both(a))
+        c.expect("child aborted walk", a.code == 0 && a.out.contains("\"files\":1,\"skipped\":1,\"skipped_why\":[\""))
+    }
     let modes = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "iac"])
     c.watch(b, "Bicep modes", both(modes))
     c.expect("Azure modes flagged", modes.code == 0 && modes.out.contains("\"files\":1") && modes.out.contains("\"findings\":[]"))
+    for label in ["SECRET_URI","SECRET_NAME","TOKEN_ISSUER_URL"] {
+        std.sys.write_text(path, "var settings = [{ name: '$label', value: 'https://vault.example.com/secrets/db' }]")?
+        let meta = bcloud.app.run(settings(b), ["bicep","audit","iac","--json"])
+        c.watch(b, "setting metadata", both(meta))
+        c.expect("metadata flagged", meta.code == 0 && meta.out.contains("\"findings\":[]"))
+    }
+    for source in ["var settings = [{\n name: 'DB_PASSWORD',\n slotSetting: false,\n value: '$w'\n}]", "@secure()\noutput adminPassword string = '$w'"] {
+        std.sys.write_text(path, source)?
+        let audit = bcloud.app.run(settings(b), ["bicep","audit","iac","--json"])
+        c.watch(b, "credential literal", both(audit))
+        c.expect("missed credential literal", audit.code == 1 && audit.out.contains("hardcoded-secret"))
+    }
     for pair in [("adminPassword", w.clone()), ("apiKey", d.clone()), ("url", "?sv=1&sig=$w"), ("conn", "Server=db;Password=$w;"), ("storage", "AccountKey=$d;")] {
         std.sys.write_text(path, "var config = { ${pair.0}: '${pair.1}' }\n")?
         let audit = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "iac"])
@@ -380,6 +475,12 @@ priv fn check_remote_docker(b: Bench) -> Check needs { World } {
 priv fn check_arguments(b: Bench) -> Check needs { World } {
     let c = new_check("options smuggled in as arguments")
     let s = settings(b)
+    let usage_cases: Vec<Vec<str>> = [["pg","schema","--max-rows=3","--json"], ["pg","bogus","--help","--json"], ["--root=.","--root=.","--json","mcp"]]
+    for args in usage_cases {
+        let o = bcloud.app.run(s, args)
+        c.watch(b, "short JSON usage", both(o))
+        c.expect("bad JSON usage", o.code == 2 && o.err == "see bcloud --help\n" && o.out.contains("usage"))
+    }
     // Nobody listens there: a request that goes out fails with another code than a refused argument.
     s.docker_host = "tcp://127.0.0.1:1"
     for name in ["--privileged", "--privileged alpine", "-f", "-v /:/host", "a b", "a;b", "$$(id)", "`id`", "../../images/json", "db/exec", "db?stdout=1", "db%2fexec", "db\r\nX: y", "é", " "] {
@@ -431,6 +532,8 @@ priv fn check_links(b: Bench) -> Check needs { World } fails { std.sys.IoError }
     }
     let i = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "iac"])
     c.expect("a link in a folder was followed", i.out.contains("\"files\":1,\"skipped\":1") && !i.out.contains("link.bicep"))
+    c.watch(b, "skipped Bicep reason", both(i))
+    c.expect("missing skip reason", i.out.contains("\"skipped_why\":[\""))
     // A configuration that is a link out of the root must stop everything, not fall back or open the host.
     std.sys.Fs.symlink("$outside/bcloud.toml", "${b.root}/bcloud.toml")?
     let s = settings(b)
@@ -492,6 +595,13 @@ priv fn check_frames(b: Bench) -> Check needs { World } fails { std.os.Errno, st
         c.watch(b, "broken arguments", a)
         c.expect("broken arguments were taken", a.contains("\"isError\":true"))
     }
+    for arg in ["max_rows","tail","require","all"] {
+        let tool = match arg { "max_rows" => "pg_query", "tail" => "docker_logs", "all" => "docker_ps", _ => "env_audit" }
+        let extra = if arg == "tail" { ",\"container\":\"db\"" } else { "" }
+        let answer = bcloud.mcp.handle(settings(b), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_$tool\",\"arguments\":{\"$arg\":0$extra}}}") ?? ""
+        c.watch(b, "invalid named value", answer)
+        c.expect("argument error unnamed", answer.contains("\"isError\":true") && answer.contains(arg))
+    }
     let off = settings(b)
     off.off = true
     let a = bcloud.mcp.handle(off, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_env_audit\",\"arguments\":{\"file\":\"a.env\"}}}") ?? ""
@@ -509,8 +619,31 @@ const WRITES: [str; 28] = [
     "EXPLAIN ANALYZE DELETE FROM users", "EXPLAIN ANALYZE SELECT 1", "EXPLAIN DELETE FROM users", "SET transaction_read_only = off", "BEGIN", "COMMIT", "CALL f()", "DO $$$$ BEGIN END $$$$", "GRANT ALL ON users TO x", "SELECT setval('s', 1)",
 ]
 
+/// A quoted URL, a failed IPv6 address and enough rows for multiple buffer refills.
+priv fn schema_probe(b: Bench, mut c: Check) needs { World } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let root = b.root.clone()
+    std.sys.write_text("$root/db.yaml", "DATABASE_URL: \"postgres://app:${b.word}@build.example.com:$port/shop\"")?
+    std.sys.write_text("$root/bcloud.toml", "allowed_db_hosts = [\"build.example.com\"]\n")?
+    let script = bcloud.mock.Script { canary: b.word.clone(), schema_rows: 5000 }
+    provide { std.sys.Dns = bcloud.mock.Names } {
+        scope {
+            let server = fork { bcloud.mock.postgres(listener, script) }
+            let o = bcloud.app.run(settings(b), ["pg","schema","--env-file=db.yaml","--json"])
+            release(port, 1)
+            let seen = std.tasks.Task.join_ok(move server)
+            c.watch(b, "buffered schema", both(o))
+            c.expect("missing schema rows", seen.ready && o.code == 0 && o.out.contains("field_4999") && o.out.split("\"column\":").len() == 5001)
+        }
+    }
+    std.sys.Fs.remove("$root/bcloud.toml")?
+}
+
 priv fn check_read_only(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
     let c = new_check("nothing but reading")
+    schema_probe(b, mut c)?
     for sql in WRITES {
         c.refuses(b, sql)?
         let small = bcloud.names.lower(sql)
@@ -518,6 +651,10 @@ priv fn check_read_only(b: Bench) -> Check needs { World } fails { std.sys.IoErr
     }
     let r = with_postgres(b, giving(b, [col("id", 20001, 1, 23)], ["5"]), "pw", ["pg", "query", "SELECT id FROM users;"])?
     c.watch(b, "a reading statement", both(r.out))
+    c.expect("duplicate Parse", r.out.code == 0 && r.seen.parses == 1)
+    let late = with_postgres(b, giving(b, [col("id", 20002, 1, 23)], ["7"]), "pw", ["pg","query","SELECT id FROM users","--max-rows=5"])?
+    c.watch(b, "late view lookup", both(late.out))
+    c.expect("view consumed unnamed statement", late.seen.parses == 2 && late.out.code == 0 && late.out.out.contains("7"))
     let asked = r.seen.statements
     c.expect("the session was not made read only first", asked.len() > 3 && asked[0].contains("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY") && asked[1] == "SHOW transaction_read_only" && asked[2].contains("READ ONLY"))
     let script = giving(b, [col("id", 20001, 1, 23)], ["5"])

@@ -17,7 +17,7 @@ const MAX_FILE: u64 = 2_097_152
 const MAX_FILES: u64 = 2000
 const MAX_DEPTH: u64 = 24
 /// Folders without files of one's own.
-const SKIP: [str; 6] = ["node_modules", ".git", ".blood", "vendor", "dist", "build"]
+const SKIP: [str; 13] = ["node_modules", ".git", ".blood", "vendor", "dist", "build", ".venv", "venv", "target", "__pycache__", ".terraform", ".next", ".cache"]
 
 @derive(Copy, Eq)
 priv enum T { Name, Text, Punct, Newline }
@@ -330,11 +330,22 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
             i += 3
             continue
         }
-        if fresh && (is(t, .Name, "param") || is(t, .Name, "var")) && toks[i + 1].kind == T.Name {
+        if fresh && (is(t, .Name, "param") || is(t, .Name, "var") || is(t, .Name, "output")) && toks[i + 1].kind == T.Name {
             let name = toks[i + 1].text.clone()
             let k = i + 2
             while toks[k].kind != T.Newline && !is(toks[k], .Punct, "=") { k += 1 }
             let secret = secure || (bcloud.names.is_sensitive(name, []) && !is_about(name))
+            if t.text == "output" {
+                let leaks = secret
+                let whole = i >= output_end
+                if whole { output_end = statement_end(toks, i) }
+                let j = i + 2
+                while (whole && j < output_end) || (!whole && toks[j].kind != T.Newline) {
+                    if lists_secrets(all_, j) { leaks = true }
+                    j += 1
+                }
+                if leaks && !secure { out.findings.push(Finding { rule: "secret-in-output", severity: .High, file: file.clone(), line: t.line, name: name.clone() }) }
+            }
             let has = is(toks[k], .Punct, "=")
             let v = toks[skip_lines(toks, k + 1)]
             if has && v.kind == T.Text && ((v.fixed && !is_setting(v.text, name, secure) && (secret || is_secret_text(v.text))) || embeds_secret(all_, v)) {
@@ -345,22 +356,6 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
             secure = false
             i = if has { k + 1 } else { k }
             if has && v.kind == T.Text { i = skip_lines(toks, i) + 1 }
-            continue
-        }
-        if fresh && is(t, .Name, "output") && toks[i + 1].kind == T.Name {
-            let name = toks[i + 1].text.clone()
-            let leaks = bcloud.names.is_sensitive(name, []) && !is_about(name)
-            // Over all lines of the value, unless this line is inside one that was read.
-            let whole = i >= output_end
-            if whole { output_end = statement_end(toks, i) }
-            let k = i + 2
-            while (whole && k < output_end) || (!whole && toks[k].kind != T.Newline) {
-                if lists_secrets(all_, k) { leaks = true }
-                k += 1
-            }
-            if leaks && !secure { out.findings.push(Finding { rule: "secret-in-output", severity: .High, file: file.clone(), line: t.line, name }) }
-            secure = false
-            i += 2
             continue
         }
         // `name: value`, where the name may stand in quotes.
@@ -405,10 +400,10 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
 priv fn secret_label(toks: Vec<Tok>, i: u64) -> str {
     // Start inside this object, even when a sibling ends within the lookback window.
     let from = i
-    while from > 0 && i - from < 8 && !is(toks[from - 1], .Punct, "{") && !is(toks[from - 1], .Punct, "}") { from -= 1 }
-    for k in from..std.num.min(i + 10, toks.len() - 2) {
+    while from > 0 && i - from < 32 && !is(toks[from - 1], .Punct, "{") && !is(toks[from - 1], .Punct, "}") { from -= 1 }
+    for k in from..std.num.min(i + 32, toks.len() - 2) {
         if is(toks[k], .Punct, "}") || is(toks[k], .Punct, "{") { break }
-        if (is(toks[k], .Name, "name") || is(toks[k], .Text, "name")) && is(toks[k + 1], .Punct, ":") && toks[k + 2].kind == T.Text && bcloud.names.is_sensitive(toks[k + 2].text, []) { return toks[k + 2].text.clone() }
+        if (is(toks[k], .Name, "name") || is(toks[k], .Text, "name")) && is(toks[k + 1], .Punct, ":") && toks[k + 2].kind == T.Text && bcloud.names.is_sensitive(toks[k + 2].text, []) && !is_about(toks[k + 2].text) { return toks[k + 2].text.clone() }
     }
     ""
 }
@@ -420,11 +415,18 @@ priv fn Report.skip(mut r: Report, why: str) {
 }
 
 priv fn walk(root: str, rel: str, depth: u64, mut out: Report) needs { std.sys.Fs } fails { BicepError } {
+    try { walk_dir(root, rel, depth, mut out)? } catch { e => {
+        if depth == 0 { fail e }
+        out.skip(e.why)
+    } }
+}
+
+priv fn walk_dir(root: str, rel: str, depth: u64, mut out: Report) needs { std.sys.Fs } fails { BicepError } {
     if depth > MAX_DEPTH { out.skip("nested too deep"); return }
     let policy = bsafe.fence.FencePolicy.default()
     let here = bsafe.pinned.resolve_contained(root, if rel == "" { "." } else { rel }) catch { e => fail BicepError { code: "path_refused", why: e.message() } }
     if !(here.stat.kind is .Dir) { fail BicepError { code: "path_refused", why: "not a folder" } }
-    let list = std.sys.Fs.list(here.path) catch { std.sys.IoError { .. } => { out.skip("the folder cannot be listed"); return } }
+    let list = std.sys.Fs.list(here.path) catch { std.sys.IoError { .. } => fail BicepError { code: "path_refused", why: "the folder cannot be listed" } }
     list.sort_by({ (a: std.sys.DirEntry, b: std.sys.DirEntry) -> std.Ordering => a.name.cmp(b.name) })
     for e in list {
         let path = if rel == "" { e.name.clone() } else { "$rel/${e.name}" }

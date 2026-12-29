@@ -6,7 +6,7 @@ namespace bcloud.mcp
 pub const MAX_LINE: u64 = 1_048_576
 const VERSIONS: [str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
-const PG_ARGS: str = r#""url_env":{"type":"string","description":"variable with the connection URL; default DATABASE_URL"},"env_file":{"type":"string","description":"file with the connection URL"},"key":{"type":"string","description":"its key in env_file"}"#
+const PG_ARGS: str = r#""url_env":{"type":"string","description":"environment variable holding the connection URL","default":"DATABASE_URL"},"env_file":{"type":"string","description":"file with the connection URL"},"key":{"type":"string","description":"key in env_file (defaults to DATABASE_URL)"}"#
 
 priv struct Tool { name: str, about: str, props: str, required: str }
 
@@ -18,12 +18,13 @@ priv fn text(n: str, d: str) -> str { "\"$n\":{\"type\":\"string\",\"description
 
 priv fn tools() -> str {
     std.text.join([
-        tool(Tool { name: "bcloud_env_audit", about: "Keys and structure of an .env, YAML or JSON file. Never a value.", props: "${text("file", "path below the root")},\"require\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},${text("example", "file whose keys have to be there")}", required: "\"file\"" }),
-        tool(Tool { name: "bcloud_pg_query", about: "One reading SQL statement. Sensitive and computed columns come back redacted.", props: "${text("sql", "SELECT, WITH ... SELECT, EXPLAIN or SHOW")},\"max_rows\":{\"type\":\"integer\",\"minimum\":1},$PG_ARGS", required: "\"sql\"" }),
+        tool(Tool { name: "bcloud_env_audit", about: "Keys and structure of an .env, YAML or JSON file. Never a value.", props: "${text("file", "path below the root")},\"require\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Keys that must be present and nonempty\",\"default\":[]},${text("example", "file whose keys have to be there")}", required: "\"file\"" }),
+        tool(Tool { name: "bcloud_pg_query", about: "One reading SQL statement. Sensitive and computed columns come back redacted.", props: "${text("sql", "SELECT, WITH ... SELECT, EXPLAIN or SHOW")},\"max_rows\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Maximum rows to return\",\"default\":100},$PG_ARGS", required: "\"sql\"" }),
         tool(Tool { name: "bcloud_pg_schema", about: "Tables, columns and types.", props: "${text("table", "only this table")},$PG_ARGS", required: "" }),
-        tool(Tool { name: "bcloud_docker_ps", about: "Containers of the local Docker daemon.", props: "\"all\":{\"type\":\"boolean\"}", required: "" }),
-        tool(Tool { name: "bcloud_docker_logs", about: "The end of a container's log, redacted.", props: "${text("container", "name or id")},\"tail\":{\"type\":\"integer\",\"minimum\":1}", required: "\"container\"" }),
-        tool(Tool { name: "bcloud_bicep_audit", about: "Secrets, public access, TLS and resources in .bicep files.", props: text("dir", "folder below the root; default ."), required: "" }),
+        tool(Tool { name: "bcloud_docker_ps", about: "Containers of the local Docker daemon.", props: "\"all\":{\"type\":\"boolean\",\"description\":\"Include stopped containers\",\"default\":false}", required: "" }),
+        tool(Tool { name: "bcloud_docker_logs", about: "The end of a container's log, redacted.", props: "${text("container", "name or id")},\"tail\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Number of recent log lines\",\"default\":200}", required: "\"container\"" }),
+        tool(Tool { name: "bcloud_docker_inspect", about: "Container state, user, privileges, mounts, ports and environment key names. No environment values.", props: text("container", "name or id"), required: "\"container\"" }),
+        tool(Tool { name: "bcloud_bicep_audit", about: "Secrets, public access, TLS, resources and skipped paths with reasons.", props: r#""dir":{"type":"string","description":"Folder below the root","default":"."}"#, required: "" }),
     ], ",")
 }
 
@@ -33,11 +34,20 @@ priv fn wrong(why: str) -> bcloud.app.Failure { bcloud.app.Failure { code: "usag
 
 priv fn text_arg(args: std.json.Value, name: str) -> str fails { bcloud.app.Failure } {
     let .Some(v) = args.get_view(name) else { return "" }
-    v.as_str() ?? fail wrong("an argument has the wrong type")
+    if v.is_null() { return "" }
+    v.as_str() ?? fail wrong("$name must be a string")
+}
+priv fn required_text(args: std.json.Value, name: str) -> str fails { bcloud.app.Failure } {
+    let value = text_arg(args, name)?
+    if value.is_empty() { fail wrong("$name is required") }
+    value
 }
 priv fn number_arg(args: std.json.Value, name: str, fallback: u64) -> u64 fails { bcloud.app.Failure } {
     let .Some(v) = args.get_view(name) else { return fallback }
-    v.as_u64() ?? fail wrong("an argument has the wrong type")
+    if v.is_null() { return fallback }
+    let n = v.as_u64() ?? fail wrong("$name must be a positive integer")
+    if n == 0 { fail wrong("$name must be a positive integer") }
+    n
 }
 
 priv fn known_args(args: std.json.Value, names: [str]) fails { bcloud.app.Failure } {
@@ -45,8 +55,27 @@ priv fn known_args(args: std.json.Value, names: [str]) fails { bcloud.app.Failur
     let .Object { keys, .. } = args else { fail wrong("the arguments are not an object") }
     for i in 0..keys.len() {
         if !bcloud.names.one_of(keys[i], names) { fail wrong("unknown argument${bcloud.app.shown(keys[i])}. Allowed: ${std.text.join([n.clone() for n in names], ", ")}") }
-        for j in 0..i { if keys[j] == keys[i] { fail wrong("an argument that stands there twice") } }
+        for j in 0..i { if keys[j] == keys[i] { fail wrong("repeated argument ${keys[i]}") } }
     }
+}
+
+test "mcp: tool schema defaults, named errors and withheld output" {
+    let schema = tools()
+    assert std.json.Value.parse("[$schema]")?.len() == 7
+    for part in ["bcloud_docker_inspect", "\"default\":100", "\"default\":200", "\"default\":false", "\"default\":[]"] { assert schema.contains(part) }
+    let nulls = std.json.Value.parse(r#"{"tail":null,"dir":null,"container":null}"#)?
+    assert number_arg(nulls, "tail", 200)? == 200 && text_arg(nulls, "dir")? == ""
+    assert (try required_text(nulls, "container")) is .Err(_)
+    for bad in ["0","-1","false","\"4\""] {
+        let args = std.json.Value.parse("{\"tail\":$bad}")?
+        let why = try { let _ = number_arg(args, "tail", 200)?; "" } catch { e => e.why.clone() }
+        assert why.contains("tail")
+    }
+    let info = CallInfo {}
+    let reply_ = tool_reply("1", "{", false, mut info)
+    assert info.code == 1 && reply_.contains("withheld") && reply_.contains("\"isError\":true")
+    let ok = tool_reply("\"postgres://u:maskedword@h/db\"", r#"{"password":"maskedword"}"#, false, mut info)
+    assert info.code == 0 && !ok.contains("maskedword") && std.json.Value.parse(ok)?.is_object()
 }
 
 priv fn call(s: bcloud.app.Settings, name: str, args: std.json.Value) -> bcloud.app.Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { bcloud.app.Failure } {
@@ -54,16 +83,16 @@ priv fn call(s: bcloud.app.Settings, name: str, args: std.json.Value) -> bcloud.
         "bcloud_env_audit" => {
             known_args(args, ["file", "require", "example"])?
             let wanted: Vec<str> = []
-            if args.get_view("require") is .Some(list) {
-                if !list.is_array() { fail wrong("an argument has the wrong type") }
-                for i in 0..list.len() { if list.at_view(i) is .Some(x) { wanted.push(x.as_str() ?? fail wrong("an argument has the wrong type")) } }
+            if args.get_view("require") is .Some(list) && !list.is_null() {
+                if !list.is_array() { fail wrong("require must be an array of strings") }
+                for i in 0..list.len() { if list.at_view(i) is .Some(x) { wanted.push(x.as_str() ?? fail wrong("require must be an array of strings")) } }
             }
-            bcloud.app.env_audit(s, text_arg(args, "file")?, wanted, text_arg(args, "example")?)?
+            bcloud.app.env_audit(s, required_text(args, "file")?, wanted, text_arg(args, "example")?)?
         }
         "bcloud_pg_query" => {
             known_args(args, ["sql", "max_rows", "url_env", "env_file", "key"])?
             let c = bcloud.app.PgCall { url_env: text_arg(args, "url_env")?, env_file: text_arg(args, "env_file")?, key: text_arg(args, "key")?, max_rows: number_arg(args, "max_rows", 100)? }
-            bcloud.app.pg_query(s, text_arg(args, "sql")?, c)?
+            bcloud.app.pg_query(s, required_text(args, "sql")?, c)?
         }
         "bcloud_pg_schema" => {
             known_args(args, ["table", "url_env", "env_file", "key"])?
@@ -72,13 +101,22 @@ priv fn call(s: bcloud.app.Settings, name: str, args: std.json.Value) -> bcloud.
         }
         "bcloud_docker_ps" => {
             known_args(args, ["all"])?
-            let all_ = if args.get_view("all") is .Some(v) { v.as_bool() ?? fail wrong("an argument has the wrong type") } else { false }
+            let all_ = if args.get_view("all") is .Some(v) && !v.is_null() { v.as_bool() ?? fail wrong("all must be a boolean") } else { false }
             bcloud.app.docker_ps(s, all_)?
         }
-        "bcloud_docker_logs" => { known_args(args, ["container", "tail"])?; bcloud.app.docker_logs(s, text_arg(args, "container")?, number_arg(args, "tail", 200)?)? }
+        "bcloud_docker_inspect" => { known_args(args, ["container"])?; bcloud.app.docker_inspect(s, required_text(args, "container")?)? }
+        "bcloud_docker_logs" => { known_args(args, ["container", "tail"])?; bcloud.app.docker_logs(s, required_text(args, "container")?, number_arg(args, "tail", 200)?)? }
         "bcloud_bicep_audit" => { known_args(args, ["dir"])?; let dir = text_arg(args, "dir")?; bcloud.app.bicep_audit(s, if dir == "" { "." } else { dir })? }
         _ => fail wrong("no such tool"),
     }
+}
+
+// Only the id and tool document are dynamic. Clean each once before framing.
+priv fn tool_reply(id: str, doc: str, failed: bool, mut info: CallInfo) -> str {
+    let clean = bcloud.clean.json(doc, bcloud.app.WITHHELD)
+    let bad = failed || clean == bcloud.app.WITHHELD
+    info.code = if bad { 1 } else { 0 }
+    reply(bcloud.clean.json(id, "null"), "{\"content\":[{\"type\":\"text\",\"text\":${bcloud.clean.quote(clean)}}],\"isError\":$bad}")
 }
 
 /// Answers one line; `.None` for a notification.
@@ -118,17 +156,16 @@ priv fn handle_tracked(s: bcloud.app.Settings, line: str, mut info: CallInfo) ->
                 "bcloud_pg_query" => "mcp-pg-query",
                 "bcloud_pg_schema" => "mcp-pg-schema",
                 "bcloud_docker_ps" => "mcp-docker-ps",
+                "bcloud_docker_inspect" => "mcp-docker-inspect",
                 "bcloud_docker_logs" => "mcp-docker-logs",
                 "bcloud_bicep_audit" => "mcp-bicep-audit",
                 _ => "mcp-unknown",
             }
             // Off is no error: an agent goes on without the answer. It is never an answer without protection.
             let (doc, bad) = if s.off { ("{\"ok\":true,\"disabled\":true}", false) } else {
-                try { (call(s, name, args)?.json.clone(), false) } catch { e => (bcloud.app.error_json(e), true) }
+                try { (call(s, name, args)?.json, false) } catch { e => (bcloud.app.error_json(e), true) }
             }
-            if !bad { info.code = 0 }
-            let clean = bcloud.clean.json(doc, bcloud.app.WITHHELD)
-            reply(id, "{\"content\":[{\"type\":\"text\",\"text\":${bcloud.clean.quote(clean)}}],\"isError\":$bad}")
+            return .Some(tool_reply(id, doc, bad, mut info))
         }
         _ => problem(id, -32601, "no such method"),
     }

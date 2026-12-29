@@ -18,12 +18,13 @@ pub struct Script {
     /// Stands in every error and notice of the server.
     pub canary: str = "",
     pub canned: Vec<Canned> = [],
+    pub schema_rows: u64 = 0,
     /// Sent instead of the answer to the first statement of the caller.
     pub raw: Vec<u8> = [],
 }
 
 /// What the server saw: the statements, and every byte of the login.
-pub struct Seen { pub statements: Vec<str>, pub login: Vec<u8>, pub ready: bool }
+pub struct Seen { pub parses: u64 = 0, pub statements: Vec<str>, pub login: Vec<u8>, pub ready: bool }
 
 priv struct Peer { rx: std.bytes.Bytes }
 
@@ -187,9 +188,12 @@ priv fn converse(fd: std.os.Fd, mut p: Peer, s: Script, mut seen: Seen) needs { 
         let out = std.bytes.Bytes.new()
         if m.0 == 'X' { return }
         if m.0 == 'Q' {
+            parsed = ""
             let sql = std.text.from_utf8_lossy(m.1).replace("\0", "")
             put_error(mut out, 'N', "00000", s.canary)
-            if catalog(sql) is .Some(rows) { for row in rows { put_row(mut out, row) } }
+            if s.schema_rows > 0 && sql.contains("/*bcloud:schema*/") {
+                for i in 0..s.schema_rows { put_row(mut out, ["public", "users", "r", "field_$i", "text", "t"]) }
+            } else if catalog(sql) is .Some(rows) { for row in rows { put_row(mut out, row) } }
             else if sql == "SHOW transaction_read_only" { put_row(mut out, [if s.read_only { "on" } else { "off" }]) }
             put(mut out, 'C', b"OK\0")
             put(mut out, 'Z', b"T")
@@ -197,7 +201,7 @@ priv fn converse(fd: std.os.Fd, mut p: Peer, s: Script, mut seen: Seen) needs { 
         } else if m.0 == 'P' {
             let text = std.text.from_utf8_lossy(m.1)
             parsed = text.replace("\0", "")
-            if parsed != "VIEWDEF people" { seen.statements.push(parsed.clone()) }
+            if parsed != "VIEWDEF people" { seen.parses += 1; seen.statements.push(parsed.clone()) }
             if s.raw.len() > 0 && parsed != "VIEWDEF people" {
                 // The client may hang up as soon as it has seen enough.
                 out.push_bytes(s.raw)
@@ -243,6 +247,14 @@ pub fn docker(listener: std.os.Fd, count: u64, list: str, container: str, log: V
         let rx = std.bytes.Bytes.new()
         while std.bytes.find(rx.view_of(), 0, rx.len(), "\r\n\r\n") == rx.len() { if (std.sys.Net.recv(fd, mut rx) ?? 0) == 0 { break } }
         let head = std.text.from_utf8_lossy(rx.view_of())
+        if !head.starts_with("GET /v1.44/containers/") {
+            let _ = std.sys.Net.send(fd, "HTTP/1.1 400 Bad Request\r\n\r\n") ?? ()
+            continue
+        }
+        if head.contains("/containers/short/json") {
+            let _ = std.sys.Net.send(fd, "HTTP\r\n\r\n0123456789") ?? ()
+            continue
+        }
         let body = std.bytes.Bytes.new()
         if head.contains("/logs?") { body.push_bytes(log) } else if head.contains("/containers/json") { body.push_str(list) } else { body.push_str(container) }
         let out = std.bytes.Bytes.new()
@@ -272,6 +284,6 @@ pub fn touched(listener: std.os.Fd) -> bool needs { std.sys.Net } {
 /// A DNS that knows one name, which leads to this machine.
 pub layer Names: std.sys.Dns {
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
-        if host == "build.example.com" { ["127.0.0.1"] } else { fail std.sys.DnsError.NotFound { host: host.clone() } }
+        if host == "build.example.com" { ["::1", "invalid", "127.0.0.1"] } else { fail std.sys.DnsError.NotFound { host: host.clone() } }
     }
 }

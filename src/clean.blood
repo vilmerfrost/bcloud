@@ -64,12 +64,12 @@ pub fn one_line(s: str) -> str {
 priv fn is_token_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '+' || b == '/' || b == '=' }
 
 /// Shannon entropy in bits for each byte.
-priv fn entropy(s: str) -> f64 {
-    let counts: Vec<u64> = Vec.filled(256, 0)
-    for i in 0..s.len() { counts[s.byte(i).to_u64()] += 1 }
+priv fn entropy(s: [u8], mut counts: Vec<u64>) -> f64 {
+    for i in 0..s.len() { counts[s[i].to_u64()] += 1 }
     let total: f64 = 0.0
     let n = s.len().to_f64()
     for c in counts { if c > 0 { let p = c.to_f64() / n; total = total - p * std.f64.log2(p) } }
+    for i in 0..s.len() { counts[s[i].to_u64()] = 0 }
     total
 }
 
@@ -77,17 +77,24 @@ priv fn entropy(s: str) -> f64 {
 /// right for a log line; without it, both cases and a digit have to be there.
 pub fn looks_random(s: str, strict: bool) -> bool {
     if s.len() < 20 { return false }
+    let counts: Vec<u64> = Vec.filled(256, 0)
+    random_bytes(s, strict, mut counts)
+}
+
+priv fn random_bytes(s: [u8], strict: bool, mut counts: Vec<u64>) -> bool {
+    let slash = false
     let up = false
     let low = false
     let digit = false
     for i in 0..s.len() {
-        let b = s.byte(i)
+        let b = s[i]
+        if b == '/' { slash = true }
         if std.text.is_ascii_upper(b) { up = true } else if std.text.is_ascii_lower(b) { low = true } else if std.text.is_ascii_digit(b) { digit = true }
     }
     if !digit || !(up || low) { return false }
-    if s.contains("/") && !(up && low) { return false }
+    if slash && !(up && low) { return false }
     if !strict && !(up && low) { return false }
-    entropy(s) >= 3.0
+    entropy(s, mut counts) >= 3.0
 }
 
 /// A whole opaque literal. Do not score paths, prose or structured values as one token.
@@ -106,13 +113,14 @@ pub fn is_random_token(s: str) -> bool {
 /// Replaces the random looking runs of a text.
 pub fn mask_random(s: str, strict: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
+    let counts: Vec<u64> = Vec.filled(256, 0)
+    let bytes: [u8] = s
     let i: u64 = 0
     while i < s.len() {
         let from = i
         while i < s.len() && is_token_byte(s.byte(i)) { i += 1 }
         if i > from {
-            let run = s[from..i].clone()
-            if looks_random(run, strict) { out.push_str(MARK) } else { out.push_str(run) }
+            if i - from >= 20 && random_bytes(bytes[from..i], strict, mut counts) { out.push_str(MARK) } else { out.push_bytes(bytes[from..i]) }
         }
         if i < s.len() && !is_token_byte(s.byte(i)) { out.push_byte(s.byte(i)); i += 1 }
     }
@@ -145,4 +153,9 @@ test "clean: json stays json or goes" {
     let log = r#"{"log":"Authorization: Bearer abcdefgh\nready","n":-1.50}"#
     assert json(log, "{}") == r#"{"log":"Authorization: [REDACTED]\nready","n":-1.50}"#
     assert json("{", "gone") == "gone"
+}
+
+test "clean: token counts reset across long runs and short UTF-8 words" {
+    let mixed = "café Zk3fQ9xLm2Vb7Tn4Rw8Y aaaaaaaaaaaaaaaaaaaa1,ok "
+    assert mask_random(mixed.repeat(100), true) == "café [REDACTED] aaaaaaaaaaaaaaaaaaaa1,ok ".repeat(100)
 }

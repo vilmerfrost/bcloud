@@ -152,7 +152,7 @@ pub fn bicep_audit(s: Settings, dir: str) -> Result_ needs { std.sys.Fs } fails 
         lines.push("  resource  ${x.kind}  ${x.file}:${x.line}  ${x.symbol}")
     }
     if r.skipped > 0 { lines.push("${r.skipped} files or folders were not read: ${std.text.join(r.skipped_why, "; ")}") }
-    Result_ { json: "{\"ok\":true,\"files\":${r.files},\"skipped\":${r.skipped},\"findings\":[${std.text.join(finds, ",")}],\"resources\":[${std.text.join(resources, ",")}]}", text: std.text.join(lines, "\n"), bad }
+    Result_ { json: "{\"ok\":true,\"files\":${r.files},\"skipped\":${r.skipped},\"skipped_why\":${bcloud.clean.quote_all(r.skipped_why)},\"findings\":[${std.text.join(finds, ",")}],\"resources\":[${std.text.join(resources, ",")}]}", text: std.text.join(lines, "\n"), bad }
 }
 
 // ---- Docker

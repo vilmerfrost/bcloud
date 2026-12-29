@@ -28,6 +28,25 @@ test "env: the tail of a key without its beginning" {
     }
 }
 
+test "env: quoted YAML values and duplicate JSON positions" {
+    let y = parse_yaml("A: ''\nB: \"\" # empty\nC: ~\nD: null\nE: 'null'\nF: \"long\nOTHER: skip\"\n")
+    assert names_of(y) == "A B C D E F" && !y.open_quote
+    for i in 0..4 { assert y.keys[i].empty }
+    assert y.keys[4].value == "null" && !y.keys[5].empty
+    let j = parse_json(r#"{"API_KEY":"","API_KEY":"value","x":{"a":1},"x":{"b":2}}"#)?
+    assert j.keys[0].empty && !j.keys[1].empty && names_of(j) == "API_KEY API_KEY x x.a x x.b"
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcloud-yaml-")?
+        defer tmp.close()?
+        let root = tmp.path()
+        for q in ["'", "\""] {
+            std.sys.write_text("$root/app.yaml", "DATABASE_URL: ${q}postgres://u:p@localhost/db$q\nAPI_KEY: $q$q\n")?
+            assert connection_url(root, "app.yaml", "DATABASE_URL")? == "postgres://u:p@localhost/db"
+            assert audit(root, "app.yaml", ["API_KEY","API_KEY"], "")?.missing == ["API_KEY"]
+        }
+    }
+}
+
 test "env: yaml and json" {
     let y = parse_yaml("services:\n  db:\n    environment:\n      POSTGRES_PASSWORD: hunter22\n      - name: x\n    cert: |\n      MIIabc: def\n      more\n    key: \"-----BEGIN PRIVATE KEY-----\n      AAA: b\n      -----END PRIVATE KEY-----\"\n    port: 5432\n    url: http://x:1\n")
     std.test.assert_eq("yaml", names_of(y), "services db environment POSTGRES_PASSWORD name cert key port url")

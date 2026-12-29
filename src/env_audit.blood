@@ -158,8 +158,10 @@ pub fn parse_yaml(text: str) -> Report {
         if colon == body.len() || !is_key_name(name) { out.unclear += 1; continue }
         let value = body[colon + 1..].trim()
         if value.starts_with("|") || value.starts_with(">") { block = .Some(at) }
-        let mark = quote_of(value)
-        if mark != "" { if closing(value, mark.len(), mark) is .None { quote = mark.clone() } }
+        let mark = if value.starts_with("\"") { "\"" } else if value.starts_with("'") { "'" } else { "" }
+        if mark != "" {
+            if closing(value, 1, mark) is .Some(end) { value = value[1..end].clone() } else { quote = mark.clone(); value = "(many lines)" }
+        } else if value == "null" || value == "~" { value = "" }
         out.keys.push(new_key(name, number, value))
     }
     out.open_quote = quote != ""
@@ -167,15 +169,14 @@ pub fn parse_yaml(text: str) -> Report {
 }
 
 priv fn walk_json(v: std.json.Value, prefix: str, mut out: Report) {
-    if v is .Object { keys, .. } {
+    if v is .Object { keys, values } {
         for i in 0..keys.len() {
             let name = keys[i].clone()
-            let .Some(inner) = v.get_view(name) else { continue }
-            if !is_key_name(name) { out.unclear += 1; walk_json(inner, "$prefix?.", mut out); continue }
+            if !is_key_name(name) { out.unclear += 1; walk_json(values[i], "$prefix?.", mut out); continue }
             let path = "$prefix$name"
-            let empty = inner.is_null() || (inner.as_str() ?? "x") == "" || ((inner.is_object() || inner.is_array()) && inner.len() == 0)
-            out.keys.push(Key { name: path, line: 0, empty, sensitive: bcloud.names.is_sensitive(name, []), value: inner.as_str() ?? "" })
-            walk_json(inner, "$prefix$name.", mut out)
+            let empty = values[i].is_null() || (values[i].as_str() ?? "x") == "" || ((values[i].is_object() || values[i].is_array()) && values[i].len() == 0)
+            out.keys.push(Key { name: path, line: 0, empty, sensitive: bcloud.names.is_sensitive(name, []), value: values[i].as_str() ?? "" })
+            walk_json(values[i], "$prefix$name.", mut out)
         }
     }
     if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(x) { walk_json(x, prefix, mut out) } } }
@@ -207,16 +208,16 @@ pub fn audit(root: str, path: str, required: Vec<str>, example: str) -> Report n
     let out = parse(path, read(root, path)?)?
     let wanted = required.clone()
     if example != "" { for k in parse(example, read(root, example)?)?.keys { wanted.push(k.name.clone()) } }
-    for i in 0..out.keys.len() {
-        let name = out.keys[i].name.clone()
-        let again = false
-        for j in 0..i { if out.keys[j].name == name { again = true } }
-        if out.format == "env" && again && !out.doubled.contains(name) { out.doubled.push(name) }
+    let present: std.Set<str> = std.Set.new()
+    let seen: std.Set<str> = std.Set.new()
+    let doubled: std.Set<str> = std.Set.new()
+    for k in out.keys {
+        if !k.empty { let _ = present.insert(k.name.clone()) }
+        if out.format == "env" && !seen.insert(k.name.clone()) && doubled.insert(k.name.clone()) { out.doubled.push(k.name.clone()) }
     }
+    let missing: std.Set<str> = std.Set.new()
     for w in wanted {
-        let there = false
-        for k in out.keys { if k.name == w && !k.empty { there = true } }
-        if !there && !out.missing.contains(w) {
+        if !present.contains(w) && missing.insert(w.clone()) {
             if !is_key_name(w) { fail AuditError { code: "bad_argument", why: "a required key is not a key name" } }
             out.missing.push(w.clone())
         }

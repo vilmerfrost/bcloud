@@ -1,4 +1,4 @@
-# bcloud v2.5.1
+# bcloud v2.5.2
 
 ## Quick start for agents
 
@@ -6,9 +6,13 @@ Start with `bcloud bicep audit . --json`. Use `bcloud --version` to check the in
 
 Pass `--root DIR` to limit file access. Exit 0 means success, 1 means findings, refusal or failure, and 2 means usage. `BCLOUD_OFF=1` disables inspections and MCP tool calls. The self-tests still run.
 
-The environment auditor scans quoted values in place. Escapes and multibyte values stay private.
+The environment auditor unwraps single-line YAML quotes. Empty quoted values fail `--require`.
+A quoted `DATABASE_URL` works with `pg --env-file`. Each JSON key keeps its own value, including duplicate keys.
 
-Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated flags return 2. An unknown flag or MCP argument is named when it is a plain lowercase word, cut at `=`, so a value is never repeated. Usage hints go to stderr, separate from JSON output.
+Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated flags return 2. An unknown flag or MCP argument is named when it is a plain lowercase word, cut at `=`, so a value is never repeated. With `--json`, usage errors give one hint on stderr and a structured error on stdout.
+
+Global `--root` and `--json` work before or after commands, including `mcp` and `torture-check`.
+Valued options accept `--flag=value`. Only `pg query` takes `--max-rows`.
 
 Looks at PostgreSQL databases, Docker containers, Bicep files and `.env` files without showing a secret. A command line
 tool and an MCP server in one binary. Pure Blood `0.0.26`: no Python, no `psql`, no `docker` and no `az` program behind it.
@@ -43,6 +47,12 @@ or found something, `2` wrong usage. `BCLOUD_OFF=1` returns disabled inspection 
 
 The connection URL is not accepted on the command line, where other users of the machine can read it.
 
+The Bicep audit pairs each setting with its name across `slotSetting`. A name ending in `Uri`, `Url` or `Name` alone
+does not identify a credential. Literal credentials in `@secure()` outputs still count.
+The walk skips `node_modules`, `.git`, `.blood`, `vendor`, `dist`, `build`, `.venv`, `venv`, `target`, `__pycache__`,
+`.terraform`, `.next` and `.cache`. An unreadable target fails. Unreadable children count toward `skipped`,
+and `skipped_why` lists distinct reasons in JSON and MCP.
+
 The Bicep audit ignores empty values, common placeholders and whole Azure modes such as `ManagedIdentity`,
 `SystemAssigned`, `Disabled` and `Enabled`, regardless of case. A mode word in a direct credential field such as
 `adminPassword`, a secret app setting or an `@secure()` default still counts as a credential. The audit also reports signed URLs,
@@ -68,13 +78,16 @@ this machine only, or trust. A password is never sent in clear text.
 
 **Errors are ours.** PostgreSQL quotes values in its messages. Only the SQLSTATE comes out.
 
-**Docker is asked through its socket.** There is no command line to add an option to, and Docker contexts are not
+**Docker uses Engine API 1.44.** The daemon must support that version. A malformed status line returns a Docker error.
+Log masking reads passwords from URL authorities in environment values and all Cmd and Entrypoint arguments.
+An `@` in the path, query or fragment stays outside the password. There is no command line to add an option to, and Docker contexts are not
 followed. Environment values never come out. Secrets that a container was given are looked for in its log as they are, so a
 log line that prints a password without any hint is clean too.
 
 `DOCKER_HOST` may be a `unix://` socket or `host:port`, alone or behind `tcp://` or `http://`. The host is `localhost`, an IP address
 or a DNS name. Every host but this machine has to stand as `host:port` in `allowed_docker_hosts`, and its name is looked up only
-after that check.
+after that check. Both Docker TCP and PostgreSQL try resolved addresses in order until one connects.
+PostgreSQL buffers incoming frames and reuses the prepared query unless an origin or type lookup replaced it.
 
 **The compiler keeps the limits.** `package.blood` grants no `.Process`, so this program cannot start another one.
 
@@ -93,7 +106,12 @@ what an agent can reach, so keep it out of the agent's hands.
 ```
 
 Tools: `bcloud_env_audit`, `bcloud_pg_query`, `bcloud_pg_schema`, `bcloud_docker_ps`, `bcloud_docker_logs`,
-`bcloud_bicep_audit`. One message has 1 MiB at most.
+`bcloud_docker_inspect` and `bcloud_bicep_audit`. One message has 1 MiB at most.
+
+Pass a container name or ID in `container` for inspect and logs. Inspect returns environment names only.
+Optional arguments accept `null` for their defaults. `max_rows` defaults to 100 and `tail` to 200.
+Both require positive integers. `all` defaults to false and `require` to an empty list.
+Tool errors name invalid parameters. A withheld result sets `isError` to true.
 
 ## What it cannot do
 

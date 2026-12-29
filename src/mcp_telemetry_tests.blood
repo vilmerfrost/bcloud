@@ -25,7 +25,7 @@ test "MCP telemetry records two framed tool replies without a session row" {
             let log = "$root/calls$off.jsonl"
             provide { CallTestEnv(root, log, off), std.sys.Stdio.Capture } {
                 std.sys.Stdio.Capture.feed_text(input)
-                assert run_measured(["mcp", "--root", root.clone()]) == 0
+                assert run_measured(["--root=$root", "mcp"]) == 0
                 let wire = std.sys.Stdio.Capture.stdout_text()?
                 let frames = wire.lines()
                 assert frames.len() == 3
