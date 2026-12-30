@@ -235,22 +235,26 @@ pub fn inspect(ends: Vec<Endpoint>, container: str) -> Details needs { std.sys.D
     d
 }
 
-/// The password in `scheme://user:password@host`, as it stands and decoded.
+/// Collect raw and decoded passwords from every URL, including shell command strings.
 priv fn url_passwords(s: str, mut out: Vec<str>) {
-    let start = s.find("://") catch { NotFound { .. } => return }
-    let from = start + 3
-    let last: Option<u64> = .None
-    for i in from..s.len() {
-        let b = s.byte(i)
-        if b == '/' || b == '?' || b == '#' { break }
-        if b == '@' { last = .Some(i) }
+    let next = 0u64
+    while next < s.len() {
+        let start = s.find_from("://", next) catch { NotFound { .. } => return }
+        let from = start + 3
+        next = from
+        let last: Option<u64> = .None
+        for i in from..s.len() {
+            let b = s.byte(i)
+            if b == '/' || b == '?' || b == '#' || b == '"' || b == '\'' || b == 96 || std.text.is_ascii_space(b) { break }
+            if b == '@' { last = .Some(i) }
+        }
+        let .Some(end) = last else { continue }
+        let at = std.text.find_byte_in(s, from, end, ':')
+        if at >= end || at + 1 == end { continue }
+        let raw = s[at + 1..end].clone()
+        if (try std.enc.percent_decode_bytes(std.bytes.of_str(raw))) is .Ok(plain) { out.push(std.text.from_utf8_lossy(plain)) }
+        out.push(raw)
     }
-    let .Some(end) = last else { return }
-    let at = std.text.find_byte_in(s, from, end, ':')
-    if at >= end { return }
-    let raw = s[at + 1..end].clone()
-    if (try std.enc.percent_decode_bytes(std.bytes.of_str(raw))) is .Ok(plain) { out.push(std.text.from_utf8_lossy(plain)) }
-    out.push(raw)
 }
 
 /// What the container was given as secrets: environment values and command arguments under a secret name, and passwords
@@ -271,11 +275,12 @@ priv fn known_secrets(v: std.json.Value) -> Vec<str> {
         if eq == p.len() { continue }
         let value = p[eq + 1..].clone()
         url_passwords(value, mut found)
-        if bcloud.names.is_sensitive(p[0..eq].clone(), []) { found.push(value) }
+        if value.len() >= 4 && bcloud.names.is_sensitive(p[0..eq].clone(), []) { found.push(value) }
     }
     let out: std.Set<str> = std.Set.new()
     for s in found {
-        if s.len() < 4 { continue }
+        if s.is_empty() { continue }
+        if s.len() < 4 { let _ = out.insert(s.clone()); continue }
         let _ = out.insert(std.enc.base64_str(std.bytes.of_str(s), std.enc.Base64.Standard).replace("=", ""))
         for line in s.split("\n") { if line.trim().len() >= 4 { let _ = out.insert(line.trim()) } }
         let _ = out.insert(s.clone())
@@ -382,6 +387,13 @@ test "docker: short and non-ASCII status lines fail without slicing text" {
     }
     assert std.bytes.eq(response("HTTP/1.0 200\r\n\r\nok")?, "ok")
     assert API == "/v1.44"
+}
+
+test "docker: multiple URL passwords stop at shell boundaries" {
+    let v = std.json.Value.parse(r#"{"Config":{"Env":["URL=https://host/a,postgres://u:oneword@db,redis://u:two%77ord@cache"],"Cmd":["sh","-c","psql postgres://u:p@db && mail ops@example.com","'https://u:thirdword@host'ops@example.com"]}}"#)?
+    let secrets = known_secrets(v)
+    assert bcloud.clean.mask_known("oneword two%77ord twoword thirdword p", secrets) == "[REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED]"
+    assert !secrets.contains("p@db && mail ops")
 }
 
 test "docker: borrow leaves and mask each password once" {

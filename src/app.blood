@@ -85,6 +85,19 @@ pub fn pg_query(s: Settings, sql: str, c: PgCall) -> Result_ needs { std.sys.Dns
     Result_ { json: "{\"ok\":true,\"columns\":[${std.text.join(heads, ",")}],\"rows\":[${std.text.join(rows, ",")}],\"more\":${b(a.more)}}", text: std.text.join(lines, "\n"), bad: false }
 }
 
+pub fn pg_explain(s: Settings, sql: str, c: PgCall, warn: bool) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { Failure } {
+    let cfg = config(s)?
+    let _ = try { bcloud.sql.explain(sql, cfg.sensitive_columns)? } catch { e => fail Failure { code: "sql_refused", why: e.message() } }
+    let url = url_of(s, c)?
+    let a = try { bcloud.pg.explain(url, cfg, sql)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    let warnings: Vec<str> = []
+    if warn { for table in a.tables { warnings.push("Seq Scan on $table") } }
+    let shown = if warnings.is_empty() { "none" } else { std.text.join(warnings, ", ") }
+    let text = "Total cost: ${a.total_cost}\nEstimated rows: ${a.estimated_rows}\nPlan nodes: ${a.nodes}\nSequential scans: ${a.seq_scans}\nWarnings: $shown"
+    let json = "{\"ok\":true,\"total_cost\":${a.total_cost},\"estimated_rows\":${a.estimated_rows},\"plan_nodes\":${a.nodes},\"seq_scans\":${a.seq_scans},\"warnings\":${bcloud.clean.quote_all(warnings)}}"
+    Result_ { json, text, bad: false }
+}
+
 pub fn pg_schema(s: Settings, table: str, c: PgCall) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { Failure } {
     let cfg = config(s)?
     let url = url_of(s, c)?
@@ -113,6 +126,13 @@ pub fn pg_schema(s: Settings, table: str, c: PgCall) -> Result_ needs { std.sys.
 }
 
 // ---- Files
+
+pub fn env_diff(s: Settings, a: str, b_: str) -> Result_ needs { std.sys.Fs } fails { Failure } {
+    let d = try { bcloud.env.diff(s.root, a, b_)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    let json = "{\"ok\":true,\"missing\":${bcloud.clean.quote_all(d.missing)},\"extra\":${bcloud.clean.quote_all(d.extra)}}"
+    let text = "Missing (${d.missing.len()}): ${std.text.join(d.missing, ", ")}\nExtra (${d.extra.len()}): ${std.text.join(d.extra, ", ")}"
+    Result_ { json, text, bad: !d.missing.is_empty() || !d.extra.is_empty() }
+}
 
 pub fn env_audit(s: Settings, file: str, require: Vec<str>, example: str) -> Result_ needs { std.sys.Fs } fails { Failure } {
     let wanted = require.clone()

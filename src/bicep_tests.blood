@@ -79,7 +79,7 @@ test "bicep: a vanished child is counted and the requested root still fails" {
         let tmp = std.r#test.TempDir.with_prefix("bcloud-walk-")?
         defer tmp.close()?
         let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
-        walk(tmp.path(), "missing", 1, mut r)?
+        walk(bsafe.fence.CompiledFence.new(bsafe.fence.FencePolicy.default()), tmp.path(), "missing", 1, mut r)?
         assert r.skipped == 1 && r.skipped_why.len() == 1
         assert (try audit(tmp.path(), "missing")) is .Err(_)
         for dir in SKIP {

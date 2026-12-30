@@ -1,0 +1,87 @@
+namespace bcloud.env
+
+/// Only validated names cross the parser boundary. The first file is the reference.
+pub struct Difference { pub missing: Vec<str>, pub extra: Vec<str> }
+
+priv fn bad_compose() -> AuditError {
+    AuditError { code: "bad_file", why: "expected Compose services with environment maps or lists of key names" }
+}
+
+priv fn environment(doc: yaml.Doc, id: yaml.NodeId, mut keys: std.Set<str>) fails { AuditError } {
+    let list = doc.kind(id) == yaml.NodeKind.Seq
+    if !list && doc.kind(id) != yaml.NodeKind.Map { fail bad_compose() }
+    let next = doc.first_child(id)
+    while next is .Some(k) {
+        let item = doc.as_str(k) ?? fail bad_compose()
+        let end = if list { item.find("=") ?? item.len() } else { item.len() }
+        let name = item[0..end].clone()
+        if !is_key_name(name) { fail bad_compose() }
+        let _ = keys.insert(name)
+        next = doc.next_child(id, k)
+        if !list {
+            // Skip the entire value subtree, including block scalars.
+            let .Some(value) = next else { fail bad_compose() }
+            next = doc.next_child(id, value)
+        }
+    }
+}
+
+priv fn compose_keys(text: str, mut keys: std.Set<str>) fails { AuditError } {
+    let doc = yaml.Doc.parse(text) catch { _ => fail bad_compose() }
+    let root = doc.root_id() ?? fail bad_compose()
+    let services = doc.get(root, "services") ?? fail bad_compose()
+    if doc.kind(services) != yaml.NodeKind.Map { fail bad_compose() }
+    let next = doc.first_child(services)
+    while next is .Some(name) {
+        let service = doc.next_child(services, name) ?? fail bad_compose()
+        if doc.kind(service) != yaml.NodeKind.Map || doc.get(service, "<<") is .Some(_) { fail bad_compose() }
+        if doc.get(service, "environment") is .Some(env) {
+            environment(doc, env, mut keys)?
+        }
+        next = doc.next_child(services, service)
+    }
+}
+
+priv fn key_set(root: str, path: str) -> std.Set<str> needs { std.sys.Fs } fails { AuditError } {
+    let text = read(root, path)?
+    let lower = bcloud.names.lower(path)
+    let keys: std.Set<str> = std.Set.new()
+    if lower.ends_with(".bicep") || lower.ends_with(".bicepparam") {
+        for name in bcloud.bicep.parameter_names(text) { let _ = keys.insert(name.clone()) }
+    } else if lower.ends_with(".yml") || lower.ends_with(".yaml") || lower.ends_with(".compose") {
+        compose_keys(text, mut keys)?
+    } else {
+        let parsed = parse_env(text)
+        if parsed.open_quote { fail AuditError { code: "bad_file", why: "an environment quote never closes" } }
+        for key in parsed.keys { let _ = keys.insert(key.name.clone()) }
+    }
+    keys
+}
+
+pub fn diff(root: str, a: str, b: str) -> Difference needs { std.sys.Fs } fails { AuditError } {
+    let left = key_set(root, a)?
+    let right = key_set(root, b)?
+    let missing = [k.clone() for k in left.items() if !right.contains(k)]
+    let extra = [k.clone() for k in right.items() if !left.contains(k)]
+    missing.sort()
+    extra.sort()
+    Difference { missing, extra }
+}
+
+test "env diff compares declarations across all formats without scanning values" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcloud-diff-")?
+        defer tmp.close()?
+        let root = tmp.path()
+        std.sys.write_text("$root/.env.example", "Z=\nA=hidden\nA=again\nSHARED='first\nVALUE=ignored\nlast'\n")?
+        std.sys.write_text("$root/app.bicep", "// param COMMENT string\n@secure()\nparam SHARED string\nparam B string = '''\nparam VALUE string\n'''\n")?
+        std.sys.write_text("$root/compose.yml", "services:\n  web:\n    image: hidden\n    environment:\n      SHARED: |\n        VALUE: hidden\n      B: null\n  job:\n    environment: ['C=hidden=more', B]\n")?
+        let d = diff(root, ".env.example", "app.bicep")?
+        assert d.missing == ["A", "Z"] && d.extra == ["B"]
+        let other = diff(root, "compose.yml", "app.bicep")?
+        assert other.missing == ["C"] && other.extra.is_empty()
+        std.sys.write_text("$root/bad.yaml", "services: {web: {environment: [hidden value]}}")?
+        assert (try diff(root, "bad.yaml", "app.bicep")) is .Err(_)
+        assert (try diff(root, "../escape", "app.bicep")) is .Err(_)
+    }
+}

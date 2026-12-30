@@ -28,6 +28,12 @@ test "env: the tail of a key without its beginning" {
     }
 }
 
+test "env: YAML comments leave nulls empty and hashes intact" {
+    let y = parse_yaml("A: null # todo\nB: # comment\nC: ~\t# comment\nD: '# x' # more\nE: x#y # note\nF:\tNULL # note")
+    assert y.keys.len() == 6 && y.keys[0].empty && y.keys[1].empty && y.keys[2].empty && y.keys[5].empty
+    assert y.keys[3].value == "# x" && y.keys[4].value == "x#y"
+}
+
 test "env: quoted YAML values and duplicate JSON positions" {
     let y = parse_yaml("A: ''\nB: \"\" # empty\nC: ~\nD: null\nE: 'null'\nF: \"long\nOTHER: skip\"\n")
     assert names_of(y) == "A B C D E F" && !y.open_quote

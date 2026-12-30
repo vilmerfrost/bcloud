@@ -501,9 +501,18 @@ priv fn P.call(mut p: P) fails { Refused } {
 
 /// Reads one statement, or says why it may not run. `extra` are more sensitive column names.
 pub fn plan(text: str, extra: Vec<str>) -> Plan fails { Refused } {
+    parse_plan(text, extra, false)?
+}
+
+/// Only the parser supplies EXPLAIN options. Keep the references for catalog checks.
+pub fn explain(text: str, extra: Vec<str>) -> Plan fails { Refused } {
+    parse_plan(text, extra, true)?
+}
+
+priv fn parse_plan(text: str, extra: Vec<str>, summary: bool) -> Plan fails { Refused } {
     let empty = Plan { kind: .Rows, sql: "", tables: [], derived: [], ctes: [], refs: [], aliases: [], nested: [], safe_numbers: [], ordered: false }
     let p = P { toks: lex(text)?, i: 0, depth: 0, plan: move empty, loose: 0, aggregate: 0, nested_at: [], star: false }
-    if p.eat("show") {
+    if !summary && p.eat("show") {
         p.plan.kind = .Setting
         if p.kind() != Tok.Word || !bcloud.names.one_of(p.text(), SETTINGS) { fail p.no("a setting that is not on the allowlist") }
         p.put(p.text().to_owned())
@@ -519,6 +528,10 @@ pub fn plan(text: str, extra: Vec<str>) -> Plan fails { Refused } {
             }
         }
         if !p.is_word("select") && !p.is_word("with") && !p.is_punct("(") { fail p.no("only SELECT, WITH ... SELECT, EXPLAIN and SHOW may run") }
+        if summary {
+            p.plan.kind = .Explain
+            p.plan.sql = "EXPLAIN (FORMAT JSON)"
+        }
         let items = p.query(true)?
         if !p.star { p.plan.safe_numbers = [it.safe for it in items] }
     }

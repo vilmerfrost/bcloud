@@ -1,4 +1,4 @@
-# bcloud v2.5.2
+# bcloud v2.6.0
 
 ## Quick start for agents
 
@@ -6,7 +6,7 @@ Start with `bcloud bicep audit . --json`. Use `bcloud --version` to check the in
 
 Pass `--root DIR` to limit file access. Exit 0 means success, 1 means findings, refusal or failure, and 2 means usage. `BCLOUD_OFF=1` disables inspections and MCP tool calls. The self-tests still run.
 
-The environment auditor unwraps single-line YAML quotes. Empty quoted values fail `--require`.
+The environment auditor unwraps single-line YAML quotes. Empty quotes, `null # note` and comment-only values fail `--require`. Quoted hashes and URL fragments stay intact.
 A quoted `DATABASE_URL` works with `pg --env-file`. Each JSON key keeps its own value, including duplicate keys.
 
 Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated flags return 2. An unknown flag or MCP argument is named when it is a plain lowercase word, cut at `=`, so a value is never repeated. With `--json`, usage errors give one hint on stderr and a structured error on stdout.
@@ -15,7 +15,7 @@ Global `--root` and `--json` work before or after commands, including `mcp` and 
 Valued options accept `--flag=value`. Only `pg query` takes `--max-rows`.
 
 Looks at PostgreSQL databases, Docker containers, Bicep files and `.env` files without showing a secret. A command line
-tool and an MCP server in one binary. Pure Blood `0.0.26`: no Python, no `psql`, no `docker` and no `az` program behind it.
+tool and an MCP server in one binary. Pure Blood `0.0.28` with no Python, no `psql`, no `docker` and no `az` program behind it.
 
 ```sh
 blood build --release -o ./bcloud
@@ -33,7 +33,9 @@ id | comment | password_hash
 | Command | Shows |
 |---|---|
 | `bcloud pg query <sql>` | the rows of one `SELECT`, `WITH ... SELECT`, `EXPLAIN` or `SHOW` |
+| `bcloud pg explain <sql> [--warn-seqscan]` | five lines of plan estimates and warnings, with no row data |
 | `bcloud pg schema [table]` | tables, columns and types, with the sensitive column names marked |
+| `bcloud env diff <a> <b>` | key names missing from or extra in the second file |
 | `bcloud env-audit <file>` | keys, line numbers, empty, doubled and missing keys. Never a value |
 | `bcloud docker ps [--all]` | containers |
 | `bcloud docker logs <container>` | the end of a log, redacted |
@@ -46,6 +48,38 @@ id | comment | password_hash
 or found something, `2` wrong usage. `BCLOUD_OFF=1` returns disabled inspection results. MCP tool calls report disabled. Help, version and torture checks remain available.
 
 The connection URL is not accepted on the command line, where other users of the machine can read it.
+
+### Check a PostgreSQL plan
+
+```sh
+bcloud pg explain 'SELECT id FROM widgets' --warn-seqscan
+bcloud pg explain 'SELECT id FROM widgets' --warn-seqscan --json
+```
+
+Pass a single `SELECT` or `WITH ... SELECT`, optionally prefixed with `EXPLAIN`. The usual connection options and
+SQL checks apply. The server receives `EXPLAIN (FORMAT JSON)` in a read-only transaction. The command refuses
+`ANALYZE` and writes. It discards filters, expressions and raw plan text.
+
+The five lines give total cost, estimated output rows, node count, sequential scan count and warnings.
+JSON uses `total_cost`, `estimated_rows`, `plan_nodes`, `seq_scans` and `warnings`. Add `--warn-seqscan` to name
+each scanned table once. A name absent from the query appears as `[withheld]`. Warnings alone exit 0.
+
+### Compare environment keys
+
+```sh
+bcloud env diff .env.example compose.yaml --json
+bcloud env diff app.bicep production.bicepparam
+```
+
+The first file is the reference. `missing` lists its keys absent from the second file. `extra` lists keys only in the second.
+Names are case-sensitive, sorted and counted once. Empty keys and parameters with defaults count as declarations.
+Values are never compared or printed. Matching sets exit 0. Differences exit 1.
+
+Use dotenv assignments, top-level Bicep `param` declarations or assignments, or Compose `services.*.environment`
+maps and lists in `.yaml`, `.yml` or `.compose` files. Compose keys are the union across services.
+The command reads explicit entries only. It does not expand variables, follow `env_file`, or evaluate YAML merges.
+
+### Audit Bicep
 
 The Bicep audit pairs each setting with its name across `slotSetting`. A name ending in `Uri`, `Url` or `Name` alone
 does not identify a credential. Literal credentials in `@secure()` outputs still count.
@@ -79,7 +113,7 @@ this machine only, or trust. A password is never sent in clear text.
 **Errors are ours.** PostgreSQL quotes values in its messages. Only the SQLSTATE comes out.
 
 **Docker uses Engine API 1.44.** The daemon must support that version. A malformed status line returns a Docker error.
-Log masking reads passwords from URL authorities in environment values and all Cmd and Entrypoint arguments.
+Log masking checks every URL in environment values and all Cmd and Entrypoint arguments. It masks raw and percent-decoded passwords, even short ones. Whitespace and quotes end the authority.
 An `@` in the path, query or fragment stays outside the password. There is no command line to add an option to, and Docker contexts are not
 followed. Environment values never come out. Secrets that a container was given are looked for in its log as they are, so a
 log line that prints a password without any hint is clean too.
@@ -105,8 +139,11 @@ what an agent can reach, so keep it out of the agent's hands.
 { "mcpServers": { "bcloud": { "command": "/path/to/bcloud", "args": ["mcp", "--root", "/path/to/project"] } } }
 ```
 
-Tools: `bcloud_env_audit`, `bcloud_pg_query`, `bcloud_pg_schema`, `bcloud_docker_ps`, `bcloud_docker_logs`,
+The nine tools are `bcloud_env_audit`, `bcloud_env_diff`, `bcloud_pg_explain`, `bcloud_pg_query`, `bcloud_pg_schema`, `bcloud_docker_ps`, `bcloud_docker_logs`,
 `bcloud_docker_inspect` and `bcloud_bicep_audit`. One message has 1 MiB at most.
+
+Pass `a` and `b` to `bcloud_env_diff`. Differences are a successful comparison.
+Pass `sql` and optional `warn_seqscan` (default false) to `bcloud_pg_explain` with the usual `url_env`, `env_file` or `key` options.
 
 Pass a container name or ID in `container` for inspect and logs. Inspect returns environment names only.
 Optional arguments accept `null` for their defaults. `max_rows` defaults to 100 and `tail` to 200.
@@ -134,7 +171,7 @@ Tool errors name invalid parameters. A withheld result sets `isError` to true.
 
 ## Local telemetry
 
-The CLI uses [btelemetry 0.1.0](https://github.com/vilmerfrost/btelemetry/tree/eadbecc12be38da4d1345de07addf2e2ac8194b0).
+The CLI uses [btelemetry 0.2.0](https://github.com/vilmerfrost/btelemetry/tree/ad4e056526c23d89d77528fbc64b3ecd3861dc85).
 Source builds need a C11 compiler for its peak RSS shim. The dependency has
 `.Clock`, `.Env`, `.Fs` and FFI access. Each CLI command logs a timestamp,
 the tool and a known command name, the project basename, elapsed time, peak RSS,
@@ -157,8 +194,8 @@ blood build --release -o ./bcloud && ./bcloud torture-check --all
 bsynth scan --repo . --json
 ```
 
-[bsafe](vendor/bsafe) is linked as a workspace member, an exact copy of its commit
-`bd21c96f58007b7b8d8dda26775241bd849f531b`. See [AGENTS.md](AGENTS.md) for how to prove that.
+Run `blood pkg fetch` before an offline build. The lockfile pins [bsafe 0.2.0](https://github.com/vilmerfrost/bsafe/tree/839f35092bdcdc82355c5e0a6dfef49075e0d879)
+and btelemetry 0.2.0 by Git revision. Blood supplies the TOML and YAML parsers.
 
 MIT license.
 

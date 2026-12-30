@@ -153,7 +153,7 @@ pub fn parse_yaml(text: str) -> Report {
         let body = line.clone()
         while body.starts_with("- ") { body = body[2..].trim(); at += 2 }
         let colon = std.text.find_byte_in(body, 0, body.len(), ':')
-        while colon < body.len() && colon + 1 < body.len() && body.byte(colon + 1) != ' ' { colon = std.text.find_byte_in(body, colon + 1, body.len(), ':') }
+        while colon < body.len() && colon + 1 < body.len() && !std.text.is_ascii_space(body.byte(colon + 1)) { colon = std.text.find_byte_in(body, colon + 1, body.len(), ':') }
         let name = body[0..colon].trim().replace("\"", "").replace("'", "")
         if colon == body.len() || !is_key_name(name) { out.unclear += 1; continue }
         let value = body[colon + 1..].trim()
@@ -161,7 +161,16 @@ pub fn parse_yaml(text: str) -> Report {
         let mark = if value.starts_with("\"") { "\"" } else if value.starts_with("'") { "'" } else { "" }
         if mark != "" {
             if closing(value, 1, mark) is .Some(end) { value = value[1..end].clone() } else { quote = mark.clone(); value = "(many lines)" }
-        } else if value == "null" || value == "~" { value = "" }
+        } else {
+            // A hash inside a plain scalar (for example a URL fragment) is data.
+            for i in 0..value.len() {
+                if value.byte(i) == '#' && (i == 0 || std.text.is_ascii_space(value.byte(i - 1))) {
+                    value = value[0..i].trim()
+                    break
+                }
+            }
+            if bcloud.names.lower(value) == "null" || value == "~" { value = "" }
+        }
         out.keys.push(new_key(name, number, value))
     }
     out.open_quote = quote != ""

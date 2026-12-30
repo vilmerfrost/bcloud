@@ -1,8 +1,8 @@
-# CLAUDE.md: `bcloud` v2.5.2
+# CLAUDE.md: `bcloud` v2.6.0
 
-Build with Blood 0.0.26. Check `bcloud --version`, `bcloud bicep --help` and `bcloud bicep audit . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
+Build with Blood 0.0.28. Check `bcloud --version`, `bcloud bicep --help` and `bcloud bicep audit . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
-The environment auditor unwraps single-line YAML quotes. Empty quoted values fail `--require`.
+The environment auditor unwraps single-line YAML quotes. Empty quotes, `null # note` and comment-only values fail `--require`. Quoted hashes and URL fragments stay intact.
 A quoted `DATABASE_URL` works with `pg --env-file`. Each JSON key keeps its own value, including duplicate keys.
 
 Bicep mode and placeholder exceptions apply only to whole literals. Test each planted credential in isolation.
@@ -12,7 +12,14 @@ Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit -
 Global `--root` and `--json` work before or after commands, including `mcp` and `torture-check`.
 Valued options accept `--flag=value`. Only `pg query` takes `--max-rows`.
 
-Use Docker API 1.44. Test each URL password source separately in logs, including positional arguments.
+Keep `pg explain` and `bcloud_pg_explain` on the SQL guard, catalog checks and read-only session.
+Use fixed `EXPLAIN (FORMAT JSON)` without ANALYZE. Return only five summary fields. With `--warn-seqscan`,
+name only relations in the validated query. Keep filters, expressions and rows out of both outputs.
+`env diff a b` and `bcloud_env_diff` compare declared names only, including empty declarations.
+Keep both files below the root. Report sorted missing and extra keys in b. CLI differences exit 1.
+
+Use Docker API 1.44. Test each URL password source separately, including multiple URLs per argument or environment value.
+Stop the authority at whitespace or quotes. Mask raw and decoded passwords, including short ones.
 Keep MCP inspect read-only and use the CLI field list. Redact the tool document once and mark withheld replies as errors.
 Test Bicep metadata, slot settings, secure output literals and `skipped_why` for missing children.
 Try all resolved addresses after host checks. Keep PostgreSQL frame limits and re-describe after a catalog query or view lookup replaces the unnamed statement.
@@ -21,5 +28,5 @@ Try all resolved addresses after host checks. Keep PostgreSQL frame limits and r
 2. Follow [AGENTS.md](AGENTS.md). User guide: [README.md](README.md).
 3. **0% Python**, functions at 450 lines or less, `provide { std.sys.Host }` in `src/main.blood` and tests only.
 4. **Allowlists only.** Never swap one for a list of forbidden things. No text from outside in an error.
-5. **Gate:** `blood check && blood lint && blood test`, then `./bcloud torture-check --all` (`11/11`, `0` bytes leaked), then
+5. **Gate:** `blood check && blood lint && blood test`, then `./bcloud torture-check --all` (`13/13`, `0` bytes leaked), then
    `bsynth scan --repo . --json`.

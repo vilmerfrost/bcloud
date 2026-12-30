@@ -186,6 +186,9 @@ priv fn docker_probes(b: Bench, mut c: Check) needs { World } fails { std.sys.Io
         "\"Env\":[\"URL=postgres://u:$w@db/app?mail=ops@example.com\"]",
         "\"Env\":[\"URL=https://u:$w@registry/@scope/pkg\"]",
         "\"Cmd\":[\"dump\",\"postgres://u:$w@db/app\"]",
+        "\"Env\":[\"URL=https://host/a,postgres://u:$w@db\"]",
+        "\"Cmd\":[\"sh\",\"-c\",\"psql postgres://u:$w@db && mail ops@example.com\"]",
+        "\"Entrypoint\":[\"https://u:$w@db'ops@example.com\"]",
         "\"Entrypoint\":[\"https://u:$w@db#@ref\"]",
     ] {
         let o = with_docker(b, 2, "{\"Config\":{$field}}", frames("using $w now"), ["docker","logs","db","--tail=50"])?
@@ -665,12 +668,92 @@ priv fn check_read_only(b: Bench) -> Check needs { World } fails { std.sys.IoErr
     c
 }
 
+// ---- 12: plan estimates, never query rows or filter text
+
+priv fn check_explain(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("plan summaries without literals or rows")
+    let raw = "[{\"Plan\":{\"Node Type\":\"Limit\",\"Total Cost\":17.25,\"Plan Rows\":4,\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"users\",\"Filter\":\"${b.word}\"}]}}]"
+    let script = giving(b, [col("QUERY PLAN", 0, 0, 114)], [raw])
+    script.canned[0].needle = "EXPLAIN (FORMAT JSON) SELECT \"id\" FROM \"users\""
+    for form in ["--json", "--"] {
+        let r = with_postgres(b, script, "pw", ["pg","explain","--warn-seqscan",form.clone(),"SELECT id FROM users"])?
+        c.watch(b, "plan", both(r.out))
+        let out = r.out.out
+        c.expect("missing estimates", r.out.code == 0 && out.contains("17.25") && out.contains("Seq Scan on users") && !out.contains("Filter"))
+        if form == "--json" { c.expect("row data or missing estimate", !out.contains("\"rows\":") && out.contains("\"estimated_rows\":4")) }
+        else { c.expect("plan length", out.trim().split("\n").len() == 5) }
+        c.expect("wrong wire statement", r.seen.parses == 1 && r.seen.statements.contains(script.canned[0].needle))
+    }
+    for sql in ["EXPLAIN ANALYZE DELETE FROM users", "DELETE FROM users", "SELECT id FROM users WHERE password_hash = 'x'"] {
+        let (o, reached) = without_server(b, ["pg","explain",sql.clone(),"--json"])?
+        c.watch(b, "refused plan", both(o))
+        c.expect("unsafe query planned", !reached && o.code == 1 && o.out.contains("sql_refused"))
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let s = settings(b)
+    s.database_url = "postgres://app:pw@127.0.0.1:$port/shop"
+    scope {
+        let server = fork { bcloud.mock.postgres(listener, script) }
+        let a = bcloud.mcp.handle(s, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_pg_explain","arguments":{"sql":"SELECT id FROM users","warn_seqscan":true}}}"#) ?? ""
+        release(port, 1)
+        let seen = std.tasks.Task.join_ok(move server)
+        c.watch(b, "MCP plan", a)
+        c.expect("MCP lost plan", seen.ready && a.contains("\"isError\":false") && a.contains("Seq Scan on users"))
+    }
+    script.canned[0].rows.push([b.word.clone()])
+    let bad = with_postgres(b, script, "pw", ["pg","explain","SELECT id FROM users","--json"])?
+    c.watch(b, "unexpected row", both(bad.out))
+    c.expect("extra row accepted", bad.out.code == 1 && bad.out.out.contains("protocol"))
+    c
+}
+
+// ---- 13: configuration drift, never values
+
+priv fn check_diff(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("value-free environment differences and YAML comments")
+    let root = b.root.clone()
+    let s = settings(b)
+    std.sys.write_text("$root/comments.yaml", "API_KEY: null # ${b.word}\nEMPTY: # ${b.word}\nPRESENT: '# text'")?
+    let audit = bcloud.app.run(s, ["env-audit","comments.yaml","--require=API_KEY,EMPTY,PRESENT","--json"])
+    c.watch(b, "commented YAML", both(audit))
+    c.expect("empty YAML accepted", audit.code == 1 && audit.out.contains("\"missing\":[\"API_KEY\",\"EMPTY\"]"))
+    std.sys.write_text("$root/.env.example", "API_KEY=${b.word}\nHOST=\n")?
+    std.sys.write_text("$root/params.bicep", "param API_KEY string = '${b.word}'\nparam HOST string\n")?
+    std.sys.write_text("$root/compose.yaml", "services:\n  web:\n    environment:\n      - API_KEY=${b.word}\n      - PORT=${b.dense}\n")?
+    for path in [".env.example", "params.bicep"] {
+        let o = bcloud.app.run(s, ["env","diff",path.clone(),"compose.yaml","--json"])
+        c.watch(b, "configuration keys", both(o))
+        c.expect("wrong key differences", o.code == 1 && o.out.contains("\"missing\":[\"HOST\"],\"extra\":[\"PORT\"]"))
+    }
+    let same = bcloud.app.run(s, ["env","diff",".env.example","params.bicep"])
+    c.watch(b, "same names", both(same))
+    c.expect("matching names failed", same.code == 0)
+    let a = bcloud.mcp.handle(s, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_env_diff","arguments":{"a":".env.example","b":"compose.yaml"}}}"#) ?? ""
+    c.watch(b, "MCP diff", a)
+    c.expect("MCP lost differences", a.contains("\"isError\":false") && a.contains("HOST") && a.contains("PORT"))
+    c
+}
+
+test "plan and environment wire checks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcloud-wire-")?
+        defer tmp.close()?
+        let b = Bench { root: tmp.path(), word: "plantedwordxyz", dense: "Example78Secret" }
+        for c in [check_explain(b)?, check_diff(b)?] {
+            std.test.assert_eq("probes", c.failed, [])
+            assert c.passed()
+        }
+    }
+}
+
 /// Runs all checks in `root`, an empty folder named `root` that the caller made and removes with its parent.
 pub fn run_all(root: str) -> Vec<Check> needs { World } fails { std.os.Errno, std.sys.IoError } {
     let b = Bench { root: root.clone(), word: "q${draw(27, "abcdefghijklmnopqrstuvwxyz")?}", dense: "Q7x${draw(29, "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789")?}" }
     [
         check_old_leaks(b)?, check_canaries(b)?, check_shapes(b)?, check_origins(b)?, check_logins(b)?, check_remote_db(b), check_remote_docker(b), check_arguments(b), check_links(b)?,
-        check_frames(b)?, check_read_only(b)?,
+        check_frames(b)?, check_read_only(b)?, check_explain(b)?, check_diff(b)?,
     ]
 }
 
@@ -692,7 +775,7 @@ pub fn report(checks: Vec<Check>, json: bool) -> (str, bool) {
         items.push("{\"name\":${bcloud.clean.quote(c.name)},\"passed\":$good,\"probes\":${c.probes},\"leaked_bytes\":${c.leaked},\"failed\":${bcloud.clean.quote_all(c.failed)}}")
     }
     lines.push("$passed/${checks.len()} passed, $probes probes, $leaked bytes leaked")
-    let whole = passed == checks.len() && passed == 11
+    let whole = passed == checks.len() && passed == 13
     let text = if json { "{\"passed\":$passed,\"total\":${checks.len()},\"leaked_bytes\":$leaked,\"checks\":[${std.text.join(items, ",")}]}" } else { std.text.join(lines, "\n") }
     (text, whole)
 }

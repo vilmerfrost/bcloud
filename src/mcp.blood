@@ -19,6 +19,8 @@ priv fn text(n: str, d: str) -> str { "\"$n\":{\"type\":\"string\",\"description
 priv fn tools() -> str {
     std.text.join([
         tool(Tool { name: "bcloud_env_audit", about: "Keys and structure of an .env, YAML or JSON file. Never a value.", props: "${text("file", "path below the root")},\"require\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Keys that must be present and nonempty\",\"default\":[]},${text("example", "file whose keys have to be there")}", required: "\"file\"" }),
+        tool(Tool { name: "bcloud_env_diff", about: "Compare names in dotenv, Bicep or Compose files. Missing and extra keys in b, never values.", props: "${text("a", "reference file below the root")},${text("b", "file to compare below the root")}", required: "\"a\",\"b\"" }),
+        tool(Tool { name: "bcloud_pg_explain", about: "Estimate a read-only SELECT plan. Never ANALYZE or row data.", props: "${text("sql", "SELECT or WITH ... SELECT")},\"warn_seqscan\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Name tables with sequential scans\"},$PG_ARGS", required: "\"sql\"" }),
         tool(Tool { name: "bcloud_pg_query", about: "One reading SQL statement. Sensitive and computed columns come back redacted.", props: "${text("sql", "SELECT, WITH ... SELECT, EXPLAIN or SHOW")},\"max_rows\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Maximum rows to return\",\"default\":100},$PG_ARGS", required: "\"sql\"" }),
         tool(Tool { name: "bcloud_pg_schema", about: "Tables, columns and types.", props: "${text("table", "only this table")},$PG_ARGS", required: "" }),
         tool(Tool { name: "bcloud_docker_ps", about: "Containers of the local Docker daemon.", props: "\"all\":{\"type\":\"boolean\",\"description\":\"Include stopped containers\",\"default\":false}", required: "" }),
@@ -61,8 +63,8 @@ priv fn known_args(args: std.json.Value, names: [str]) fails { bcloud.app.Failur
 
 test "mcp: tool schema defaults, named errors and withheld output" {
     let schema = tools()
-    assert std.json.Value.parse("[$schema]")?.len() == 7
-    for part in ["bcloud_docker_inspect", "\"default\":100", "\"default\":200", "\"default\":false", "\"default\":[]"] { assert schema.contains(part) }
+    assert std.json.Value.parse("[$schema]")?.len() == 9
+    for part in ["bcloud_pg_explain", "bcloud_env_diff", "bcloud_docker_inspect", "\"default\":100", "\"default\":200", "\"default\":false", "\"default\":[]"] { assert schema.contains(part) }
     let nulls = std.json.Value.parse(r#"{"tail":null,"dir":null,"container":null}"#)?
     assert number_arg(nulls, "tail", 200)? == 200 && text_arg(nulls, "dir")? == ""
     assert (try required_text(nulls, "container")) is .Err(_)
@@ -88,6 +90,16 @@ priv fn call(s: bcloud.app.Settings, name: str, args: std.json.Value) -> bcloud.
                 for i in 0..list.len() { if list.at_view(i) is .Some(x) { wanted.push(x.as_str() ?? fail wrong("require must be an array of strings")) } }
             }
             bcloud.app.env_audit(s, required_text(args, "file")?, wanted, text_arg(args, "example")?)?
+        }
+        "bcloud_env_diff" => {
+            known_args(args, ["a", "b"])?
+            bcloud.app.env_diff(s, required_text(args, "a")?, required_text(args, "b")?)?
+        }
+        "bcloud_pg_explain" => {
+            known_args(args, ["sql", "warn_seqscan", "url_env", "env_file", "key"])?
+            let c = bcloud.app.PgCall { url_env: text_arg(args, "url_env")?, env_file: text_arg(args, "env_file")?, key: text_arg(args, "key")? }
+            let warn = if args.get_view("warn_seqscan") is .Some(v) && !v.is_null() { v.as_bool() ?? fail wrong("warn_seqscan must be a boolean") } else { false }
+            bcloud.app.pg_explain(s, required_text(args, "sql")?, c, warn)?
         }
         "bcloud_pg_query" => {
             known_args(args, ["sql", "max_rows", "url_env", "env_file", "key"])?
@@ -154,6 +166,8 @@ priv fn handle_tracked(s: bcloud.app.Settings, line: str, mut info: CallInfo) ->
             info.cmd = match name {
                 "bcloud_env_audit" => "mcp-env-audit",
                 "bcloud_pg_query" => "mcp-pg-query",
+                "bcloud_pg_explain" => "mcp-pg-explain",
+                "bcloud_env_diff" => "mcp-env-diff",
                 "bcloud_pg_schema" => "mcp-pg-schema",
                 "bcloud_docker_ps" => "mcp-docker-ps",
                 "bcloud_docker_inspect" => "mcp-docker-inspect",

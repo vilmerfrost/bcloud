@@ -1,0 +1,87 @@
+namespace bcloud.pg
+
+/// A plan may contain SQL literals, filters, and private names from views. Keep
+/// numbers and names already present in the caller's validated FROM list only.
+pub struct Summary {
+    pub total_cost: str,
+    pub estimated_rows: u64,
+    pub nodes: u64 = 0,
+    pub seq_scans: u64 = 0,
+    pub tables: Vec<str> = [],
+}
+
+priv fn invalid_plan() -> PgError { broken("expected one PostgreSQL JSON plan") }
+
+priv fn visit_plan(node: std.json.Value, plan: bcloud.sql.Plan, depth: u64, mut out: Summary) fails { PgError } {
+    if depth > 64 { fail invalid_plan() }
+    let kind = node.get_view("Node Type") ?? fail invalid_plan()
+    let name = kind.as_str() ?? fail invalid_plan()
+    out.nodes += 1
+    if name == "Seq Scan" || name == "Parallel Seq Scan" {
+        out.seq_scans += 1
+        let relation = node.get_view("Relation Name") ?? fail invalid_plan()
+        let table = relation.as_str() ?? fail invalid_plan()
+        let label: str = "[withheld]"
+        for t in plan.tables {
+            if t.name == table { label = bcloud.clean.one_line(bcloud.clean.text(t.name)); break }
+        }
+        if !out.tables.contains(label) { out.tables.push(label) }
+    }
+    if node.get_view("Plans") is .Some(children) {
+        if !children.is_array() { fail invalid_plan() }
+        for i in 0..children.len() {
+            let child = children.at_view(i) ?? fail invalid_plan()
+            visit_plan(child, plan, depth + 1, mut out)?
+        }
+    }
+}
+
+priv fn summarize(raw: str, plan: bcloud.sql.Plan) -> Summary fails { PgError } {
+    let doc = std.json.Value.parse(raw) catch { _ => fail invalid_plan() }
+    if !doc.is_array() || doc.len() != 1 { fail invalid_plan() }
+    let first = doc.at_view(0) ?? fail invalid_plan()
+    let root = first.get_view("Plan") ?? fail invalid_plan()
+    let cost = root.get_view("Total Cost") ?? fail invalid_plan()
+    let rows = root.get_view("Plan Rows") ?? fail invalid_plan()
+    if (cost.as_f64() ?? -1.0) < 0.0 { fail invalid_plan() }
+    let out = Summary { total_cost: cost.encode(), estimated_rows: rows.as_u64() ?? fail invalid_plan() }
+    visit_plan(root, plan, 0, mut out)?
+    out
+}
+
+priv fn explain_now(dsn: Dsn, cfg: bcloud.config.Config, plan: bcloud.sql.Plan) -> Summary needs { std.sys.Dns, std.sys.Net, std.sys.Random } fails { PgError } {
+    let fd = connect(dsn)?
+    defer std.sys.Net.close_quiet(move fd)
+    let s = session(cfg)
+    open(fd, mut s, dsn)?
+    check_tables(fd, mut s, plan)?
+    let list = describe(fd, mut s, plan.sql)?
+    if list.len() != 1 || list[0].kind != JSON || list[0].table != 0 { fail invalid_plan() }
+    let reply = execute(fd, mut s, 2)?
+    send(fd, 'X', b"")?
+    if reply.more || reply.rows.len() != 1 || reply.rows[0].len() != 1 { fail invalid_plan() }
+    summarize(text_at(reply.rows[0], 0), plan)?
+}
+
+pub fn explain(url: str, cfg: bcloud.config.Config, sql: str) -> Summary needs { std.sys.Dns, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { PgError } {
+    let plan = bcloud.sql.explain(sql, cfg.sensitive_columns) catch { e => fail PgError { code: "sql_refused", why: e.message() } }
+    let dsn = parse_dsn(url)?
+    check_host(dsn, cfg.allowed_db_hosts)?
+    try { with_timeout(std.time.seconds(LIMIT_SECONDS)) { explain_now(dsn, cfg, plan)? } } catch {
+        std.tasks.Timeout { .. } => fail PgError { code: "timeout", why: "the database did not answer in time" },
+        _ => ?,
+    }
+}
+
+test "pg explain accepts only plans and withholds server-only text" {
+    let plan = bcloud.sql.explain("EXPLAIN SELECT id FROM users", [])?
+    assert plan.kind == bcloud.sql.Kind.Explain && plan.sql == "EXPLAIN (FORMAT JSON) SELECT \"id\" FROM \"users\""
+    for sql in ["SHOW timezone", "DELETE FROM users", "EXPLAIN ANALYZE SELECT 1", "SELECT 1; SELECT 2", "WITH x AS (DELETE FROM users RETURNING id) SELECT id FROM x"] {
+        assert (try bcloud.sql.explain(sql, [])) is .Err(_)
+    }
+    let a = summarize(r#"[{"Plan":{"Total Cost":12.5,"Plan Rows":9,"Node Type":"Append","Plans":[{"Node Type":"Seq Scan","Relation Name":"users"},{"Node Type":"Seq Scan","Relation Name":"hidden"}]}}]"#, plan)?
+    assert a.total_cost == "12.5" && a.estimated_rows == 9 && a.nodes == 3 && a.seq_scans == 2 && a.tables == ["users","[withheld]"]
+    for raw in ["hidden", "[]", "[{},{}]", r#"[{"Plan":{"Node Type":"Result","Plan Rows":1,"Total Cost":"hidden"}}]"#] {
+        assert (try summarize(raw, plan)) is .Err(_)
+    }
+}

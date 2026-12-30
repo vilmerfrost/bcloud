@@ -357,14 +357,18 @@ priv fn run_plan(fd: std.os.Fd, mut s: Session, plan: bcloud.sql.Plan, max_rows:
         if again.len() != list.len() { fail broken("the answer changed its columns") }
         for i in 0..list.len() { if again[i].table != list[i].table || again[i].attnum != list[i].attnum || again[i].kind != list[i].kind { fail broken("the answer changed its columns") } }
     }
+    let reply = execute(fd, mut s, max_rows)?
+    present(plan, s.extra, move columns, list, move reply)?
+}
+
+priv fn execute(fd: std.os.Fd, mut s: Session, max_rows: u64) -> Reply needs { std.sys.Net } fails { PgError } {
     send(fd, 'B', b"\0\0\0\0\0\0\0\0")?
     let run = std.bytes.Bytes.new()
     run.push_byte(0)
     run.push_u32_be(max_rows.to_u32())
     send(fd, 'E', run.view_of())?
     send(fd, 'S', b"")?
-    let reply = collect(fd, mut s)?
-    present(plan, s.extra, move columns, list, move reply)?
+    collect(fd, mut s)?
 }
 
 /// Try each resolved address in order. Keep localhost on loopback even with a custom resolver.

@@ -40,6 +40,7 @@ priv fn telemetry_command(args: Vec<str>) -> str {
         "docker" => "docker",
         "bicep" => "bicep",
         "env-audit" => "env-audit",
+        "env" => "env",
         "mcp" => "mcp",
         "torture-check" => "torture-check",
         _ => "",

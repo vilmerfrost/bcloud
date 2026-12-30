@@ -129,11 +129,13 @@ pub fn mask_random(s: str, strict: bool) -> str {
 
 /// Replaces every known secret in a text, longest first so that no tail stays behind.
 pub fn mask_known(s: str, secrets: Vec<str>) -> str {
-    let list = [x.clone() for x in secrets if x.len() >= 4]
+    let list = [x.clone() for x in secrets if !x.is_empty()]
     list.sort_by({ (a: str, b: str) -> std.Ordering => b.len().cmp(a.len()) })
     let out = s.clone()
-    for x in list { if out.contains(x) { out = out.replace(x, MARK) } }
-    out
+    // Docker strips NUL from logs. Expand the marker last so a one-letter
+    // password cannot match a letter in a previously inserted marker.
+    for x in list { if out.contains(x) { out = out.replace(x, "\0") } }
+    out.replace("\0", MARK)
 }
 
 test "clean: random runs" {

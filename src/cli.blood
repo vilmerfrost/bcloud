@@ -1,8 +1,8 @@
 namespace bcloud.app
 
-pub const VERSION: str = "2.5.2"
+pub const VERSION: str = "2.6.0"
 
-pub const HELP: str = r#"Use this instead of printing raw settings, psql output or Docker logs (bcloud 2.5.2).
+pub const HELP: str = r#"Use this instead of printing raw settings, psql output or Docker logs (bcloud 2.6.0).
   bcloud bicep audit . --json
   bcloud env-audit settings.json --require REGION --json
   bcloud pg query 'SELECT 1' --max-rows 1 --json
@@ -12,9 +12,12 @@ Put --root and --json before or after a command. Valued flags accept --flag=valu
 
   bcloud pg query <sql>            run one SELECT, WITH ... SELECT, EXPLAIN or SHOW
       --max-rows N                 at most N rows (default 100)
+  bcloud pg explain <sql>          five-line SELECT or WITH plan, never ANALYZE or row data
+      --warn-seqscan               name tables with sequential scans
   bcloud pg schema [table]         tables, columns and types
       --url-env NAME               variable with the connection URL (default DATABASE_URL)
       --env-file FILE --key KEY    take the connection URL from a file instead
+  bcloud env diff <a> <b>          keys missing from or extra in b (.env, Bicep, Compose), no values
   bcloud env-audit <file>          keys and structure of an .env, YAML or JSON file, never a value
       --require A,B                keys that have to be there
       --example FILE               a file whose keys have to be there
@@ -22,7 +25,7 @@ Put --root and --json before or after a command. Valued flags accept --flag=valu
   bcloud docker logs <container>   the end of a log, redacted   --tail N (default 200)
   bcloud docker inspect <container> mounts, ports, user, privileges and environment key names
   bcloud bicep audit [dir]         secrets, public access and TLS, resources and reasons for skipped paths
-  bcloud mcp [--root DIR]          seven read-only tools over stdin and stdout
+  bcloud mcp [--root DIR]          nine read-only tools over stdin and stdout
   bcloud torture-check --all       attack this build and count what leaks
 
   --json                           JSON instead of text
@@ -121,10 +124,19 @@ priv fn pg_call(a: Args) -> PgCall fails { Failure } {
 priv fn dispatch(s: Settings, command: str, rest: Vec<str>) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
     match command {
         "pg query" => { let a = read_args(rest, [], PG_FLAGS)?; pg_query(s, a.one("statement")?, pg_call(a)?)? }
+        "pg explain" => {
+            let a = read_args(rest, ["--warn-seqscan"], PG_SCHEMA_FLAGS)?
+            pg_explain(s, a.one("statement")?, pg_call(a)?, a.flags.contains("--warn-seqscan"))?
+        }
         "pg schema" => {
             let a = read_args(rest, [], PG_SCHEMA_FLAGS)?
             if a.words.len() > 1 { fail usage("one table at most") }
             pg_schema(s, if a.words.len() == 1 { a.words[0].clone() } else { "" }, pg_call(a)?)?
+        }
+        "env diff" => {
+            let a = read_args(rest, [], [])?
+            if a.words.len() != 2 || a.words[0].is_empty() || a.words[1].is_empty() { fail usage("env diff needs two files") }
+            env_diff(s, a.words[0], a.words[1])?
         }
         "env-audit" => {
             let a = read_args(rest, [], ["--require", "--example"])?
@@ -145,11 +157,11 @@ priv fn dispatch(s: Settings, command: str, rest: Vec<str>) -> Result_ needs { s
 pub fn wants_help(args: Vec<str>) -> bool {
     if args.is_empty() { return false }
     if args.len() == 1 && bcloud.names.one_of(args[0], ["--help","-h","help"]) { return true }
-    let group = bcloud.names.one_of(args[0], ["pg","docker","bicep"])
+    let group = bcloud.names.one_of(args[0], ["pg","docker","bicep","env"])
     if args.len() != 2 && !(group && args.len() == 3 && !args[1].starts_with("-")) { return false }
     if !bcloud.names.one_of(args[args.len() - 1], ["--help","-h"]) { return false }
     if args.len() == 3 {
-        return bcloud.names.one_of("${args[0]} ${args[1]}", ["pg schema", "pg query", "docker ps", "docker logs", "docker inspect", "bicep audit"])
+        return bcloud.names.one_of("${args[0]} ${args[1]}", ["pg schema", "pg query", "pg explain", "env diff", "docker ps", "docker logs", "docker inspect", "bicep audit"])
     }
     group || bcloud.names.one_of(args[0], ["mcp","torture-check","env-audit"])
 }
@@ -163,7 +175,7 @@ pub fn bad_options(message: str, json: bool) -> Outcome {
 
 test "all help paths and duplicate flags are handled before access" {
     for name in ["pg","docker","bicep","env-audit","mcp","torture-check"] { assert wants_help([name.clone(),"--help"]) }
-    for pair in [("pg","schema"),("pg","query"),("docker","ps"),("docker","logs"),("docker","inspect"),("bicep","audit")] {
+    for pair in [("pg","schema"),("pg","query"),("pg","explain"),("env","diff"),("docker","ps"),("docker","logs"),("docker","inspect"),("bicep","audit")] {
         assert wants_help([pair.0.clone(),pair.1.clone(),"--help"])
     }
     assert (try read_args(["--all","--all"], ["--all"], [])) is .Err(_)
@@ -215,7 +227,7 @@ pub fn run_parsed(base: Settings, move g: Global) -> Outcome needs { std.sys.Dns
     if rest.len() == 1 && rest[0] == "--version" { return Outcome { code: 0, out: "bcloud $VERSION\n", err: "" } }
     if base.off { return Outcome { code: 0, out: if json { "{\"ok\":true,\"disabled\":true}\n" } else { "bcloud is off (BCLOUD_OFF=1); nothing was read\n" }, err: "" } }
     let command = rest.remove(0) ?? ""
-    if (command == "pg" || command == "docker" || command == "bicep") && rest.len() > 0 { command = "$command ${rest.remove(0) ?? ""}" }
+    if (command == "pg" || command == "docker" || command == "bicep" || command == "env") && rest.len() > 0 { command = "$command ${rest.remove(0) ?? ""}" }
     try {
         let r = dispatch(Settings { root, ..base.clone() }, command, rest)?
         Outcome { code: if r.bad { 1 } else { 0 }, out: "${if json { bcloud.clean.json(r.json, WITHHELD) } else { bcloud.clean.text(r.text) }}\n", err: "" }
@@ -240,7 +252,7 @@ test "cli: globals, equals values, valid help and short JSON errors" {
     assert (try read_args(["--tail="], [], ["--tail"])) is .Err(_)
     assert !wants_help(["pg","bogus","--help"]) && !wants_help(["docker","query","--help"])
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let cases: Vec<Vec<str>> = [["--json","pg","schema","--max-rows=2"], ["pg","bogus","--help","--json"], ["--root=.","--root",".","--json"]]
+        let cases: Vec<Vec<str>> = [["--json","env","diff","a"], ["--json","pg","explain","--max-rows=2","SELECT 1"], ["--json","pg","query","--warn-seqscan","SELECT 1"], ["--json","pg","schema","--max-rows=2"], ["pg","bogus","--help","--json"], ["--root=.","--root",".","--json"]]
         for args in cases {
             let o = run(Settings {}, args)
             assert o.code == 2 && o.err == HINT && std.json.Value.parse(o.out)?.is_object()

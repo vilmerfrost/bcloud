@@ -1,8 +1,8 @@
-# AGENTS.md: `bcloud` v2.5.2
+# AGENTS.md: `bcloud` v2.6.0
 
-Build with Blood 0.0.26. Check `bcloud --version`, `bcloud bicep --help` and `bcloud bicep audit . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
+Build with Blood 0.0.28. Check `bcloud --version`, `bcloud bicep --help` and `bcloud bicep audit . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
-The environment auditor unwraps single-line YAML quotes. Empty quoted values fail `--require`.
+The environment auditor unwraps single-line YAML quotes. Empty quotes, `null # note` and comment-only values fail `--require`. Quoted hashes and URL fragments stay intact.
 A quoted `DATABASE_URL` works with `pg --env-file`. Each JSON key keeps its own value, including duplicate keys.
 
 In Bicep, match Azure modes and placeholders as whole literals only. Pair each app setting with its own label.
@@ -13,7 +13,14 @@ Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit -
 Global `--root` and `--json` work before or after commands, including `mcp` and `torture-check`.
 Valued options accept `--flag=value`. Only `pg query` takes `--max-rows`.
 
-Use Docker API 1.44. Test each URL password source separately in logs, including positional arguments.
+Keep `pg explain` and `bcloud_pg_explain` on the SQL guard, catalog checks and read-only session.
+Use fixed `EXPLAIN (FORMAT JSON)` without ANALYZE. Return only five summary fields. With `--warn-seqscan`,
+name only relations in the validated query. Keep filters, expressions and rows out of both outputs.
+`env diff a b` and `bcloud_env_diff` compare declared names only, including empty declarations.
+Keep both files below the root. Report sorted missing and extra keys in b. CLI differences exit 1.
+
+Use Docker API 1.44. Test each URL password source separately, including multiple URLs per argument or environment value.
+Stop the authority at whitespace or quotes. Mask raw and decoded passwords, including short ones.
 Keep MCP inspect read-only and use the CLI field list. Redact the tool document once and mark withheld replies as errors.
 Test Bicep metadata, slot settings, secure output literals and `skipped_why` for missing children.
 Try all resolved addresses after host checks. Keep PostgreSQL frame limits and re-describe after a catalog query or view lookup replaces the unnamed statement.
@@ -38,11 +45,11 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 |---|---|
 | `src/sql_lex.blood`, `src/sql_guard.blood` | tokens, the grammar that may run, the rules for sensitive columns |
 | `src/names.blood` | which names are secret |
-| `src/pg_dsn.blood`, `src/pg_wire.blood`, `src/pg_client.blood` | URL and host, frames and login, origins and redaction |
-| `src/env_audit.blood`, `src/docker.blood`, `src/bicep.blood` | the other inspectors |
+| `src/pg_dsn.blood`, `src/pg_wire.blood`, `src/pg_client.blood`, `src/pg_explain.blood` | URL and host, frames and login, origins and redaction |
+| `src/env_audit.blood`, `src/env_diff.blood`, `src/docker.blood`, `src/bicep.blood` | the other inspectors |
 | `src/clean.blood`, `src/config.blood` | the last step before output, `bcloud.toml` |
 | `src/app.blood`, `src/cli.blood`, `src/mcp.blood`, `src/main.blood` | commands, command line, MCP, the program |
-| `src/mock.blood`, `src/torture.blood` | servers that send secrets, and the 11 checks |
+| `src/mock.blood`, `src/torture.blood` | servers that send secrets, and the 13 checks |
 
 ## Rules for changes
 
@@ -52,19 +59,16 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 - A new output gets a planted secret in `src/torture.blood`. Then break the new defence on purpose and see the check fail.
 - The user guide is [README.md](README.md). Change it in the same commit.
 
-## `bsafe`
+## Dependencies
 
-`vendor/bsafe` is commit `bd21c96f58007b7b8d8dda26775241bd849f531b` of `bsafe`, unchanged. This workspace member stays local. Fetch the pinned `btelemetry` dependency before building offline. Never edit the copy. This has to print the tree of that
-commit, `89ab9689c6d9bfaeb48a87bf5f506696cbd614f5`:
-
-```sh
-git rev-parse HEAD:vendor/bsafe
-```
+Fetch the Git pins for `bsafe` and `btelemetry` (both 0.2.0) and Blood's `toml` and `yaml` packages with `blood pkg fetch` before working offline.
+Keep the manifest and lockfile together. Compile one `bsafe.fence.CompiledFence` per Bicep walk.
+Keep pinned file reads and limit each environment file exception to the explicitly requested path.
 
 ## Before you commit
 
 ```sh
 blood check && blood lint && blood test
-blood build --release -o ./bcloud && ./bcloud torture-check --all   # 11/11, 0 bytes leaked
+blood build --release -o ./bcloud && ./bcloud torture-check --all   # 13/13, 0 bytes leaked
 bsynth scan --repo . --json
 ```
