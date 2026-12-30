@@ -1,4 +1,4 @@
-# bcloud v2.7.0
+# bcloud v2.8.0
 
 ## Quick start for agents
 
@@ -32,6 +32,10 @@ id | comment | password_hash
 
 | Command | Shows |
 |---|---|
+| `bcloud pg migrate-check FILE` | rolling compatibility, locks, rewrites and sample hazards |
+| `bcloud pg analyze FILE` | grouped SQL and sequential scan context |
+| `bcloud pg plan-drift --baseline FILE --candidate FILE` | cost, scan, join and row changes |
+| `bcloud verify --mode fixture\|dry-run\|remote` | local checks, a plan or a confirmed read-only probe |
 | `bcloud pg query <sql>` | the rows of one `SELECT`, `WITH ... SELECT`, `EXPLAIN` or `SHOW` |
 | `bcloud pg explain <sql> [--warn-seqscan]` | five lines of plan estimates and warnings, with no row data |
 | `bcloud pg schema [table]` | tables, columns and types, with the sensitive column names marked |
@@ -46,6 +50,41 @@ id | comment | password_hash
 
 `--json` gives JSON, `--root DIR` sets the folder that no file may lead out of. Exit status: `0` fine, `1` refused, failed
 or found something, `2` wrong usage. `BCLOUD_OFF=1` returns disabled inspection results. MCP tool calls report disabled. Help, version and torture checks remain available.
+
+### Check migrations and plans offline
+
+Use UTF-8 files of up to 8 MiB each below `--root`. The examples in [examples/pg](examples/pg) include a narrowing migration and a slower plan. Both examples exit 1.
+
+```sh
+bcloud pg migrate-check examples/pg/change.sql --before examples/pg/schema.sql --sample-json examples/pg/rows.json --json
+bcloud pg analyze examples/pg/calls.jsonl --schema examples/pg/schema.sql --json
+bcloud pg plan-drift --baseline examples/pg/baseline.json --candidate examples/pg/candidate.json --json
+```
+
+**Migrations.** Supply a `CREATE TABLE` schema and a JSON array of row objects, a single row, or rows under a table name. Keys match column names. The report counts sampled values and identifies empty strings, zero, minus one, null, the string `"NaN"` and strings at the new character limit. It compares character counts, signed integer ranges and decimal precision and scale. Samples never appear in the report.
+
+Read hazards by statement number. The rolling compatibility score is binary. A known or possible contract break scores 0 and exits 1. A score of 100 means no break detected. Check lock and rewrite risks independently. A blocking index build takes a SHARE lock and can block writes even with compatible code. The analyzer estimates worst-case locks and possible rewrites. It does not simulate data, defaults, triggers or all PostgreSQL syntax. Unclassified operations require review. Use `--dsn auto` or another local DSN to compare with the current catalog on loopback or a Unix socket. The catalog query is read-only. No migration statement runs.
+
+**Workloads.** Use semicolon-separated SQL or one JSON object per line. Supply `sql` or `query`, plus optional `call_site`, `duration_ms`, `rows`, `request_id` or `trace_id`, `table_rows` and `plan` (EXPLAIN JSON). Literals become `$?` and literal lists become `IN ($...)`. Identifiers and call sites use stable hashes. Each group reports count, total time, nearest-rank p95 and average rows. Missing metrics count as zero. Three or more calls in one trace flag a possible N+1. Without trace IDs the group count is the fan-out.
+
+For a sequential scan, supply the whole table estimate separately from the rows the plan returns. Under 1,000 relation rows is a small lookup. At most 10% selected on a larger table triggers an index review. A simple equality can produce a quoted `CREATE INDEX CONCURRENTLY` suggestion when the guarded query confirms the names. An optional schema further restricts the suggestion. Check existing indexes before use.
+
+**Plan drift.** Supply EXPLAIN JSON or arrays of `{"name":"lookup","plan":[{"Plan":{...}}]}` objects with unique, matching names. Order may differ. The report compares total cost, child nodes by position, and row estimates. Higher cost, index to sequential scans and hash or merge joins changed to nested loops exit 1. Row deltas alone are informational. A zero baseline cost and positive candidate produce a null ratio. Query names are hashed.
+
+### Choose a verification mode
+
+```sh
+bcloud verify --mode fixture --json
+bcloud verify --mode dry-run --target bicep:. --json
+bcloud verify --mode dry-run --target sql:query.sql --json
+bcloud verify --mode dry-run --target env:settings.json --json
+bcloud verify --mode dry-run --target TEST_POSTGRES_DSN --json
+bcloud verify --mode remote --target TEST_POSTGRES_DSN --confirm-remote --json
+```
+
+- `fixture` runs deterministic, built-in checks. It refuses targets and confirmation.
+- `dry-run` checks configuration and the selected local audit or PostgreSQL target without connecting. Omit the target to plan the fixed database probe without credentials. The estimate includes outgoing PostgreSQL query and termination frames. Login and server replies vary and are excluded. Local audits transfer zero bytes. The `receipt` is a V04 `bsafe.handle.HandleEnvelope`. Validate it with `bsafe.handle.decode_envelope`.
+- `remote` requires explicit confirmation. It accepts a DSN or variable name and defaults to `DATABASE_URL`. Host policy still applies. It checks read-only mode inside a real transaction and returns a cleanup receipt after rollback and disconnect. It never runs SQL from an input file. Use a protected local tunnel for remote databases.
 
 ### Connect to PostgreSQL
 
@@ -195,11 +234,11 @@ what an agent can reach, so keep it out of the agent's hands.
 { "mcpServers": { "bcloud": { "command": "/path/to/bcloud", "args": ["mcp", "--root", "/path/to/project"] } } }
 ```
 
-The nine tools are `bcloud_env_audit`, `bcloud_env_diff`, `bcloud_pg_explain`, `bcloud_pg_query`, `bcloud_pg_schema`, `bcloud_docker_ps`, `bcloud_docker_logs`,
-`bcloud_docker_inspect` and `bcloud_bicep_audit`. One message has 1 MiB at most.
+The thirteen tools are `bcloud_env_audit`, `bcloud_env_diff`, `bcloud_pg_explain`, `bcloud_pg_query`, `bcloud_pg_schema`, `bcloud_docker_ps`, `bcloud_docker_logs`,
+`bcloud_docker_inspect`, `bcloud_bicep_audit`, `bcloud_pg_migrate_check`, `bcloud_pg_analyze`, `bcloud_pg_plan_drift` and `bcloud_verify`. One message has 1 MiB at most.
 
 Pass `a` and `b` to `bcloud_env_diff`. Differences are a successful comparison.
-Use `dsn`, `url_env` or `env_file` with optional `key` on all three PostgreSQL tools. Query and explain accept
+Use `dsn`, `url_env` or `env_file` with optional `key` on query, explain and schema. Migration takes `file` and optional `before`, `sample_json`, `dsn`. Analyze takes `file` and optional `schema`. Drift requires `baseline` and `candidate`. Verify takes `mode` and optional `target` and boolean `confirm_remote`. Query and explain accept
 `params` as an ordered array of strings. Omit it or use `null` for no parameters (`[]`).
 Pass one string for `sql` to query. For `bcloud_pg_explain`, pass
 a string or an array of SQL strings and optional `warn_seqscan` (default false).
@@ -230,7 +269,7 @@ Tool errors name invalid parameters. A withheld result sets `isError` to true.
 
 ## Local telemetry
 
-The CLI uses [btelemetry 0.3.0](https://github.com/vilmerfrost/btelemetry/tree/7413c5be3e5b10a1e6b2d0ff9198384b9e3df95c).
+The CLI uses [btelemetry 0.4.0](https://github.com/vilmerfrost/btelemetry/tree/550f76d80d85b262344aac10eccbf5ebeb0be5d8).
 Source builds need a C11 compiler for its peak RSS shim. The dependency has
 `.Clock`, `.Env`, `.Fs` and FFI access. Each CLI command logs a timestamp,
 the tool and a known command name, the project basename, elapsed time, peak RSS,
@@ -248,13 +287,13 @@ Project names can be sensitive. Set `BLOODTOOLS_TELEMETRY=0` or
 ## Develop
 
 ```sh
-blood check && blood lint && blood test
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test
 blood build --release -o ./bcloud && ./bcloud torture-check --all
 bsynth scan --repo . --json
 ```
 
-Run `blood pkg fetch` before an offline build. The lockfile pins [bsafe 0.3.0](https://github.com/vilmerfrost/bsafe/tree/c8af70e396b0876317fa2bc334c0d1095e1dc877)
-and btelemetry 0.3.0 by Git revision. Blood supplies the TOML and YAML parsers.
+Run `blood pkg fetch` before an offline build. The lockfile pins [bsafe 0.4.0](https://github.com/vilmerfrost/bsafe/tree/5909e486fe6172e4fce9e4db148a1c7afb95220c)
+and btelemetry 0.4.0 by Git revision. Blood supplies the TOML and YAML parsers.
 
 MIT license.
 

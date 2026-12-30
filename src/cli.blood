@@ -1,8 +1,8 @@
 namespace bcloud.app
 
-pub const VERSION: str = "2.7.0"
+pub const VERSION: str = "2.8.0"
 
-const INTRO: str = r#"Use this instead of printing raw settings, psql output or Docker logs (bcloud 2.7.0).
+const INTRO: str = r#"Use this instead of printing raw settings, psql output or Docker logs (bcloud 2.8.0).
   bcloud bicep audit . --json
   bcloud env-audit settings.json --require REGION --json
   bcloud pg query 'SELECT 1' --max-rows 1 --json
@@ -20,13 +20,17 @@ const PG_HELP: str = r#"  bcloud pg explain --dsn auto --sql 'SELECT 1' --sql 'S
   bcloud pg explain <sql>          five-line SELECT or WITH plan, never ANALYZE or row data
       --sql SQL [--sql SQL ...]    1-64 isolated explains with indexed results, costs and errors
       --warn-seqscan               name tables with sequential scans
+  bcloud pg migrate-check FILE [--before SCHEMA] [--sample-json ROWS] [--dsn LOCAL]
+      inspect DDL offline, optionally compare with a local read-only catalog
+  bcloud pg analyze FILE [--schema SCHEMA]   group SQL or JSONL and explain sequential scans
+  bcloud pg plan-drift --baseline FILE --candidate FILE   compare JSON plans, exit 1 on regression
   bcloud pg schema [table]         tables, columns and types
   For query and explain use --param VALUE once per $1, $2, ... in order (same values for each --sql).
   Read-only SELECT supports WITH [RECURSIVE] (SELECT/VALUES), DISTINCT ON, ::jsonb, ::text[],
   -> ->> #> #>> @> <@ ? ?| ?&, AT TIME ZONE, INTERVAL, CASE, COALESCE, NULLIF, FILTER, OVER and LATERAL.
   JSON operators require literal text, integers, parameters or ARRAYs of these on the right.
   Computed keys and sensitive JSON keys are refused before connection.
-  All pg commands return a redacted target in JSON. Choose one connection source.
+  Query, explain and schema return a redacted target in JSON. Choose one connection source.
       --dsn DSN                    PostgreSQL URI, keyword DSN, variable name, auto (btest) or env (PG*)
       --dsn 'host=/tmp/pg port=5432 dbname=shop sslmode=disable'
       --dsn 'postgresql:///shop?host=/tmp/pg&port=5432'
@@ -49,7 +53,10 @@ const OTHER: str = r#"  bcloud env diff <a> <b>          keys missing from or ex
   bcloud docker logs <container>   the end of a log, redacted   --tail N (default 200)
   bcloud docker inspect <container> mounts, ports, user, privileges and environment key names
   bcloud bicep audit [dir]         secrets, public access and TLS, resources and reasons for skipped paths
-  bcloud mcp [--root DIR]          nine read-only tools over stdin and stdout
+  bcloud verify --mode fixture     run deterministic built-in checks offline
+  bcloud verify --mode dry-run [--target DSN|sql:FILE|env:FILE|bicep:DIR]   plan without connecting
+  bcloud verify --mode remote --confirm-remote [--target DSN]   read-only PostgreSQL probe and rollback
+  bcloud mcp [--root DIR]          thirteen read-only tools over stdin and stdout
   bcloud torture-check --all       attack this build and count what leaks
 
   --json                           JSON instead of text
@@ -147,8 +154,27 @@ priv fn pg_call(a: Args) -> PgCall fails { Failure } {
     PgCall { dsn: a.value("--dsn"), params: a.all("--param"), url_env: a.value("--url-env"), env_file: a.value("--env-file"), key: a.value("--key"), max_rows: a.number("--max-rows", 100)? }
 }
 
-priv fn dispatch(s: Settings, command: str, rest: Vec<str>) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
+priv fn dispatch(s: Settings, command: str, rest: Vec<str>) -> Result_ needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
     match command {
+        "verify" => {
+            let a = read_args(rest,["--confirm-remote"],["--mode","--target"])?
+            a.none()?
+            verify(s,a.value("--mode"),a.value("--target"),a.flags.contains("--confirm-remote"))?
+        }
+        "pg migrate-check" => {
+            let a = read_args(rest,[],["--before","--sample-json","--dsn"])?
+            migrate(s,Migration { file: a.one("migration")?, before: a.value("--before"), sample_path: a.value("--sample-json"), dsn: a.value("--dsn") })?
+        }
+        "pg analyze" => {
+            let a = read_args(rest,[],["--schema"])?
+            analyze(s,a.one("SQL or JSONL file")?,a.value("--schema"))?
+        }
+        "pg plan-drift" => {
+            let a = read_args(rest,[],["--baseline","--candidate"])?
+            a.none()?
+            if a.value("--baseline") == "" || a.value("--candidate") == "" { fail usage("plan-drift needs --baseline and --candidate") }
+            plan_drift(s,a.value("--baseline"),a.value("--candidate"))?
+        }
         "pg query" => { let a = read_args(rest, [], PG_FLAGS)?; pg_query(s, a.one("statement")?, pg_call(a)?)? }
         "pg explain" => {
             let a = read_args(rest, ["--warn-seqscan"], PG_EXPLAIN_FLAGS)?
@@ -190,9 +216,9 @@ pub fn wants_help(args: Vec<str>) -> bool {
     if args.len() != 2 && !(group && args.len() == 3 && !args[1].starts_with("-")) { return false }
     if !bcloud.names.one_of(args[args.len() - 1], ["--help","-h"]) { return false }
     if args.len() == 3 {
-        return bcloud.names.one_of("${args[0]} ${args[1]}", ["pg schema", "pg query", "pg explain", "env diff", "docker ps", "docker logs", "docker inspect", "bicep audit"])
+        return bcloud.names.one_of("${args[0]} ${args[1]}", ["pg analyze", "pg migrate-check", "pg plan-drift", "pg schema", "pg query", "pg explain", "env diff", "docker ps", "docker logs", "docker inspect", "bicep audit"])
     }
-    group || bcloud.names.one_of(args[0], ["mcp","torture-check","env-audit"])
+    group || bcloud.names.one_of(args[0], ["verify","mcp","torture-check","env-audit"])
 }
 
 priv fn help_text() -> str { "$INTRO$PG_HELP$OTHER" }
@@ -201,6 +227,9 @@ priv fn command_help(args: Vec<str>) -> str {
     if args[0] != "pg" { return help_text() }
     let example = if args.len() == 2 { "bcloud pg schema --dsn auto --json" } else {
         match args[1] {
+            "migrate-check" => "bcloud pg migrate-check migration.sql --before schema.sql --json",
+            "analyze" => "bcloud pg analyze log.jsonl --json",
+            "plan-drift" => "bcloud pg plan-drift --baseline a.json --candidate b.json --json",
             "query" => "bcloud pg query 'SELECT $1::int' --param 42 --json",
             "explain" => "bcloud pg explain 'SELECT 1' --warn-seqscan --json",
             _ => "bcloud pg schema widgets --dsn auto --json",
@@ -258,12 +287,12 @@ pub fn globals(base: Settings, args: Vec<str>) -> Global fails { Failure } {
 }
 
 /// Runs one command line (without the program name) and gives back what it prints.
-pub fn run(base: Settings, args: Vec<str>) -> Outcome needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } {
+pub fn run(base: Settings, args: Vec<str>) -> Outcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } {
     let g = globals(base, args) catch { e => return bad_options(e.why, args.contains("--json")) }
     run_parsed(base, move g)
 }
 
-pub fn run_parsed(base: Settings, move g: Global) -> Outcome needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } {
+pub fn run_parsed(base: Settings, move g: Global) -> Outcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } {
     let Global { root, json, rest } = move g
     if rest.is_empty() { return bad_options("missing command", json) }
     if wants_help(rest) { return Outcome { code: 0, out: command_help(rest), err: "" } }

@@ -37,7 +37,7 @@ priv fn Check.expect(mut c: Check, what: str, good: bool) { if !good { c.failed.
 
 priv struct Run { out: bcloud.app.Outcome, seen: bcloud.mock.Seen }
 
-pub bundle World = { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks }
+pub bundle World = { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks }
 
 priv fn settings(b: Bench) -> bcloud.app.Settings { bcloud.app.Settings { root: b.root.clone() } }
 
@@ -835,12 +835,82 @@ priv fn check_batch(b: Bench) -> Check needs { World } fails { std.sys.IoError }
     c
 }
 
+// ---- 16–18: migration, verification and workload analysis
+
+priv fn probe_tool(b: Bench, mut c: Check, tool: str, args: str, expected: str) needs { World } {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_$tool\",\"arguments\":$args}}"
+    let reply = bcloud.mcp.handle(settings(b),line) ?? ""
+    c.watch(b,tool,reply)
+    c.expect("missing $tool result",reply.contains(expected))
+}
+
+priv fn check_migration(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("migration locks, narrowing and samples")
+    std.sys.write_text(std.path.join(b.root,"before.sql"),"CREATE TABLE people (name varchar(255), n bigint, amount numeric(18,4));")?
+    std.sys.write_text(std.path.join(b.root,"change.sql"),"ALTER TABLE people ALTER name TYPE varchar(3), ALTER n TYPE integer, ALTER amount TYPE numeric(10,2), ADD COLUMN required int NOT NULL; CREATE INDEX i ON people(n); -- ${b.word}")?
+    std.sys.write_text(std.path.join(b.root,"rows.json"),"[{\"name\":\"${b.word}\",\"n\":0,\"amount\":\"NaN\"},{\"name\":\"abc\",\"n\":-1,\"amount\":null},{\"name\":\"\"}]")?
+    let (out,touched) = without_server(b,["pg","migrate-check","change.sql","--before","before.sql","--sample-json","rows.json","--json"])?
+    c.watch(b,"migration",both(out))
+    c.expect("migration reached wire or reported compatible",!touched && out.code == 1 && out.out.contains("\"compatible\":false"))
+    for part in ["ACCESS EXCLUSIVE","rewrite_risk","varchar narrowing","integer narrowing","numeric narrowing","without CONCURRENTLY","max_length","NaN","minus_one","NOT NULL"] {
+        c.expect("missing $part",out.out.contains(part))
+    }
+    probe_tool(b,mut c,"pg_migrate_check",r#"{"file":"change.sql","sample_json":"rows.json","before":"before.sql"}"#,"varchar narrowing")
+    let blocked = bcloud.app.run(settings(b),["pg","migrate-check","change.sql","--dsn","postgres://user:${b.word}@db.example.org/test","--json"])
+    c.watch(b,"nonlocal catalog",both(blocked))
+    c.expect("nonlocal catalog accepted",blocked.code == 1 && blocked.out.contains("catalog"))
+    c
+}
+
+priv fn check_verify(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("verification isolation and cleanup")
+    for mode in ["fixture","dry-run","remote"] {
+        let (out,touched) = without_server(b,["verify","--mode",mode.clone(),"--json"])?
+        c.watch(b,mode,both(out))
+        c.expect("unexpected connection",!touched)
+        if mode == "remote" { c.expect("remote confirmation bypassed",out.code == 2) }
+        else { c.expect("offline failure",out.code == 0 && out.out.contains("planned_effects")) }
+    }
+    let script = giving(b,[],[])
+    let live = with_postgres(b,script,"pw",["verify","--mode","remote","--confirm-remote","--json"])?
+    c.watch(b,"remote",both(live.out))
+    c.expect("missing rollback",live.seen.ready && live.seen.statements.contains("ROLLBACK") && live.out.code == 0 && live.out.out.contains("cleanup_receipt"))
+    script.read_only = false
+    let bad = with_postgres(b,script,"pw",["verify","--mode","remote","--confirm-remote","--json"])?
+    c.watch(b,"read-only refusal",both(bad.out))
+    c.expect("false cleanup",bad.out.code == 1 && !bad.out.out.contains("cleanup_receipt"))
+    probe_tool(b,mut c,"verify","{\"mode\":\"dry-run\",\"target\":\"postgres://app:${b.word}@localhost/shop\"}","estimated_transfer_bytes")
+    probe_tool(b,mut c,"verify",r#"{"mode":"remote","confirm_remote":"true"}"#,"isError")
+    c
+}
+
+priv fn check_insights(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("query groups, scans and plan drift")
+    let row = "{\"sql\":\"SELECT n FROM people WHERE n = 1 AND name = '${b.word}'\",\"call_site\":\"${b.dense}\",\"rows\":2,\"duration_ms\":5,\"table_rows\":100000,\"plan\":[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"people\",\"Plan Rows\":2,\"Filter\":\"(n = 1) AND (name = '${b.word}')\"}}]}\n"
+    std.sys.write_text(std.path.join(b.root,"calls.jsonl"),"${row.repeat(3)}${row.replace(b.dense,"other").replace("100000","50")}")?
+    let out = bcloud.app.run(settings(b),["pg","analyze","calls.jsonl","--schema","before.sql","--json"])
+    c.watch(b,"queries",both(out))
+    for part in ["\"count\":3","\"n_plus_one\":true","\"fan_out_count\":3","CREATE INDEX CONCURRENTLY","tiny lookup","\"count\":1","\"p95_ms\":5"] {
+        c.expect("missing $part",out.code == 0 && out.out.contains(part))
+    }
+    probe_tool(b,mut c,"pg_analyze",r#"{"file":"calls.jsonl"}"#,"seq_scans")
+    let plan = "[{\"Plan\":{\"Node Type\":\"Index Scan\",\"Total Cost\":5,\"Plan Rows\":2,\"Filter\":\"${b.word}\"}}]"
+    std.sys.write_text(std.path.join(b.root,"base.json"),plan)?
+    std.sys.write_text(std.path.join(b.root,"next.json"),plan.replace("Index Scan","Seq Scan").replace(":5,",":25,").replace(":2,",":10,"))?
+    let diff = bcloud.app.run(settings(b),["pg","plan-drift","--baseline","base.json","--candidate","next.json","--json"])
+    c.watch(b,"regression",both(diff))
+    c.expect("missed plan drift",diff.code == 1 && diff.out.contains("Index Scan -> Seq Scan") && diff.out.contains("\"cost_ratio\":5") && diff.out.contains("delta"))
+    probe_tool(b,mut c,"pg_plan_drift",r#"{"baseline":"next.json","candidate":"base.json"}"#,"cost_ratio")
+    c
+}
+
 /// Runs all checks in `root`, an empty folder named `root` that the caller made and removes with its parent.
 pub fn run_all(root: str) -> Vec<Check> needs { World } fails { std.os.Errno, std.sys.IoError } {
     let b = Bench { root: root.clone(), word: "q${draw(27, "abcdefghijklmnopqrstuvwxyz")?}", dense: "Q7x${draw(29, "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789")?}" }
     [
         check_old_leaks(b)?, check_canaries(b)?, check_shapes(b)?, check_origins(b)?, check_logins(b)?, check_remote_db(b), check_remote_docker(b), check_arguments(b), check_links(b)?,
         check_frames(b)?, check_read_only(b)?, check_explain(b)?, check_diff(b)?, check_socket(b)?, check_batch(b)?,
+        check_migration(b)?, check_verify(b)?, check_insights(b)?,
     ]
 }
 
@@ -862,7 +932,7 @@ pub fn report(checks: Vec<Check>, json: bool) -> (str, bool) {
         items.push("{\"name\":${bcloud.clean.quote(c.name)},\"passed\":$good,\"probes\":${c.probes},\"leaked_bytes\":${c.leaked},\"failed\":${bcloud.clean.quote_all(c.failed)}}")
     }
     lines.push("$passed/${checks.len()} passed, $probes probes, $leaked bytes leaked")
-    let whole = passed == checks.len() && passed == 15
+    let whole = passed == checks.len() && passed == 18
     let text = if json { "{\"passed\":$passed,\"total\":${checks.len()},\"leaked_bytes\":$leaked,\"checks\":[${std.text.join(items, ",")}]}" } else { std.text.join(lines, "\n") }
     (text, whole)
 }

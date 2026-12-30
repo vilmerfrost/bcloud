@@ -1,0 +1,87 @@
+namespace bcloud.app
+
+priv struct Node { kind: str, rows: f64 }
+priv struct Snapshot { cost: f64, nodes: Map<str,Node> }
+
+priv fn node_tree(v: std.json.Value, path: str, depth: u64, mut nodes: Map<str,Node>) fails { Failure } {
+    let kind = field(v,"Node Type")
+    if depth > 64 || kind == "" { fail invalid() }
+    let rows = metric(v,"Plan Rows",-1.0)?
+    let _ = nodes.insert(path.clone(),Node { kind,rows })
+    if v.get_view("Plans") is .Some(kids) {
+        if !kids.is_array() { fail invalid() }
+        for i in 0..kids.len() { node_tree(kids.at_view(i) ?? fail invalid(),"$path.$i",depth+1,mut nodes)? }
+    }
+}
+
+priv fn root_plan(v: std.json.Value, depth: u64) -> std.json.Value fails { Failure } {
+    if depth > 6 { fail invalid() }
+    if v.is_array() && v.len() == 1 { return root_plan(v.at_view(0) ?? fail invalid(),depth+1)? }
+    for k in ["Plan","plan","QUERY PLAN"] {
+        if v.get_view(k) is .Some(n) { return root_plan(n,depth+1)? }
+    }
+    if field(v,"Node Type") == "" { fail invalid() }
+    v.clone()
+}
+
+priv fn snapshots(doc: std.json.Value) -> Map<str,Snapshot> fails { Failure } {
+    let plans = Map.new<str,Snapshot>()
+    let single: Vec<std.json.Value> = []
+    if !doc.is_array() { single.push(doc.clone()) }
+    let list = if doc.is_array() { doc.clone() } else { std.json.Value.List { items: single.items } }
+    let n = list.len()
+    if n == 0 { fail invalid() }
+    for i in 0..n {
+        let item = list.at_view(i) ?? fail invalid()
+        let name = field(item,"name")
+        if n > 1 && name == "" { fail invalid() }
+        if plans.contains(name) { fail invalid() }
+        let root = root_plan(item,0)?
+        let cost = metric(root,"Total Cost",-1.0)?
+        if cost < 0.0 { fail invalid() }
+        let nodes = Map.new<str,Node>()
+        node_tree(root,"0",0,mut nodes)?
+        let _ = plans.insert(name,Snapshot { cost,nodes })
+    }
+    plans
+}
+
+priv fn regression(a: str, b_: str) -> str {
+    if bcloud.names.one_of(a,["Index Scan","Index Only Scan","Bitmap Heap Scan"]) && bcloud.names.one_of(b_,["Seq Scan","Parallel Seq Scan"]) {
+        return "$a -> $b_"
+    }
+    if (a == "Hash Join" || a == "Merge Join") && b_ == "Nested Loop" { return "$a -> Nested Loop" }
+    ""
+}
+
+priv fn drift(a: std.json.Value, candidate: std.json.Value) -> Result_ fails { Failure } {
+    let base = snapshots(a)?
+    let after = snapshots(candidate)?
+    if base.len() != after.len() { fail invalid() }
+    let changes: Vec<str> = []
+    let bad = false
+    for name in base.keys_view() {
+        let x = base.get_view(name) ?? fail invalid()
+        let y = after.get_view(name) ?? fail invalid()
+        let kinds: Vec<str> = []
+        let estimates: Vec<str> = []
+        for path in x.nodes.keys_view() {
+            let from = x.nodes.get_view(path) ?? fail invalid()
+            let .Some(to) = y.nodes.get_view(path) else { continue }
+            let reason = regression(from.kind,to.kind)
+            if reason != "" { kinds.push("$path: $reason") }
+            if from.rows >= 0.0 && to.rows >= 0.0 && from.rows != to.rows {
+                estimates.push("{\"path\":\"$path\",\"before\":${from.rows},\"after\":${to.rows},\"delta\":${to.rows-from.rows}}")
+            }
+        }
+        let ratio = if x.cost == 0.0 { if y.cost == 0.0 { "1" } else { "null" } } else { std.json.encode(y.cost/x.cost) }
+        let regressed = x.cost < y.cost || !kinds.is_empty()
+        if regressed { bad = true }
+        changes.push("{\"name_hash\":\"${label(name)}\",\"cost_ratio\":$ratio,\"cost_delta\":${y.cost-x.cost},\"node_regressions\":${bcloud.clean.quote_all(kinds)},\"row_estimate_drift\":[${std.text.join(estimates,",")}],\"regression\":$regressed}")
+    }
+    report("{\"ok\":${!bad},\"regression\":$bad,\"plans\":[${std.text.join(changes,",")}]}",bad)?
+}
+
+pub fn plan_drift(s: Settings, baseline: str, candidate: str) -> Result_ needs { std.sys.Fs } fails { Failure } {
+    drift(document(input(s,baseline)?)?,document(input(s,candidate)?)?)?
+}

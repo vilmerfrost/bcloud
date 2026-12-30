@@ -1,0 +1,71 @@
+namespace bcloud.app
+
+priv fn fixture() -> Result_ fails { Failure } {
+    let cfg = bcloud.config.parse("max_rows = 5") catch { _ => fail invalid() }
+    preflight("SELECT 1",cfg,PgCall {},false)?
+    if (try preflight("DELETE FROM accounts",cfg,PgCall {},false)) is .Ok(_) { fail invalid() }
+    let schema = schema_widths("CREATE TABLE a (n bigint)")?
+    let r = review("ALTER TABLE a ALTER COLUMN n TYPE integer",mut schema,std.json.Value.Null,false)?
+    if !r.bad || !r.json.contains("narrowing") { fail invalid() }
+    report(r#"{"ok":true,"mode":"fixture","verified":true,"checks":["config","read_only_sql","narrowing"],"planned_effects":[],"estimated_transfer_bytes":0}"#,false)?
+}
+
+priv fn probe_target(s: Settings, target: str, cfg: bcloud.config.Config) -> bcloud.pg.Dsn needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let dsn = database(s,PgCall { dsn: if target.starts_with("pg:") && !target.starts_with("pg://") { target[3..].clone() } else { target.clone() } })?
+    bcloud.pg.check_host(dsn,cfg.allowed_db_hosts) catch { _ => fail Failure { code: "host_refused", why: "verification host is not allowed" } }
+    dsn
+}
+
+// No DNS, sockets, process execution or remote filesystem capabilities.
+priv fn dry_run(s: Settings, target: str) -> Result_ needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Failure } {
+    let cfg = config(s)?
+    let effects: Vec<str> = ["check bcloud.toml"]
+    let bytes = 0u64
+    let bad = false
+    if target.starts_with("env:") {
+        effects.push("audit required environment keys")
+        bad = env_audit(s,target[4..].clone(),[],"")?.bad
+    } else if target.starts_with("bicep:") {
+        effects.push("audit Bicep resources")
+        bad = bicep_audit(s,target[6..].clone())?.bad
+    } else if target.starts_with("sql:") {
+        effects.push("validate one read-only SQL statement")
+        preflight(input(s,target[4..].clone())?,cfg,PgCall {},false)?
+    } else {
+        if target != "" { let _ = probe_target(s,target,cfg)? }
+        preflight("SHOW transaction_read_only",cfg,PgCall {},false)?
+        for step in bcloud.pg.probe_steps() {
+            if step == "terminate" { bytes += 5 }
+            else if step != "connect" { bytes += step.len()+6 }
+            effects.push(step.clone())
+        }
+    }
+    let plan = "\"planned_effects\":${bcloud.clean.quote_all(effects)},\"estimated_transfer_bytes\":$bytes"
+    let hash = bsafe.handle.tree_fingerprint([target.clone(),plan.clone()])
+    let handle = bsafe.handle.HandleEnvelope {
+        kind: .Check, handle_id: "verify-$hash", repo_hash: bsafe.handle.scope_hash([s.root.clone()]), tree_hash: hash,
+        created_epoch_ms: std.num.max(std.time.wall_ns(),0).to_u64()/1_000_000, ok: !bad,
+        summary: "bcloud dry-run", payload_json: "{$plan}",
+    }
+    let receipt = bsafe.handle.encode_envelope(handle) catch { _ => fail invalid() }
+    report("{\"ok\":${!bad},\"mode\":\"dry-run\",\"verified\":false,$plan,\"receipt\":$receipt}",bad)?
+}
+
+pub fn verify(s: Settings, mode: str, target: str, confirm: bool) -> Result_ needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
+    if mode != "remote" && confirm { fail usage("--confirm-remote requires remote mode") }
+    match mode {
+        "fixture" => {
+            if target != "" { fail usage("fixture uses built-in inputs only") }
+            fixture()?
+        }
+        "dry-run" => dry_run(s,target)?,
+        "remote" => {
+            if !confirm { fail usage("remote verification requires --confirm-remote") }
+            let cfg = config(s)?
+            let dsn = probe_target(s,target,cfg)?
+            bcloud.pg.probe(dsn,cfg) catch { _ => fail Failure { code: "probe_failed", why: "remote verification or cleanup failed" } }
+            report(r#"{"ok":true,"mode":"remote","verified":true,"read_only":true,"cleanup_receipt":{"rollback":true,"connection_closed":true}}"#,false)?
+        }
+        _ => fail usage("choose --mode fixture, dry-run or remote"),
+    }
+}

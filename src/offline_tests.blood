@@ -1,0 +1,75 @@
+namespace bcloud.app
+
+test "v280: width comparison and lock classes" {
+    let schema = schema_widths("CREATE TABLE a (n bigint, p numeric(18,4), s varchar(255))")?
+    let rows = document(r#"[{"n":2147483648,"p":123456789.321,"s":"abc"},{"n":-1,"p":"NaN","s":"éé"},{"n":0,"p":null,"s":""}]"#)?
+    let r = review("alter table a alter n type int, alter p type numeric(10,2), alter s type varchar(2)",mut schema,rows,false)?
+    for part in ["integer narrowing","numeric narrowing","varchar narrowing","max_length","empty_string","zero","minus_one","NaN","null","precision","integer range","character width"] {
+        assert r.bad && r.json.contains(part)
+    }
+    let empty = std.json.Value.Null
+    let safe = review("alter table a add column x int; create index concurrently ix on a(n)",mut schema,empty,false)?
+    assert !safe.bad && safe.json.contains("\"hazards\":[]")
+    for ddl in ["drop table a","truncate a","alter table a drop column s","alter table a add x int not null"] {
+        assert review(ddl,mut schema,empty,false)?.bad
+    }
+    assert review("lock table a",mut schema,empty,false)?.json.contains("ACCESS EXCLUSIVE")
+    assert review("create index ix on a(n)",mut schema,empty,false)?.json.contains("SHARE")
+}
+
+test "v280: SQL comments and literals stay outside fingerprints" {
+    let r = analyze_text("SELECT * FROM t WHERE k IN (1,2); select * from t where k in ('hidden;value'); -- hidden\n SELECT * FROM t WHERE k IN ($1)",Map.new<str,Width>(),[])?
+    assert r.json.contains("IN ($...)") && r.json.contains("\"count\":3") && !r.json.contains("hidden")
+}
+
+test "v280: named plans align by name and inspect child nodes" {
+    let a = document(r#"[{"name":"a","plan":{"Node Type":"Hash Join","Total Cost":3,"Plans":[{"Node Type":"Index Scan"}]}},{"name":"b","plan":{"Node Type":"Result","Total Cost":0}}]"#)?
+    let b_ = document(r#"[{"name":"b","plan":{"Node Type":"Result","Total Cost":0}},{"name":"a","plan":{"Node Type":"Nested Loop","Total Cost":2,"Plans":[{"Node Type":"Seq Scan"}]}}]"#)?
+    let d = drift(a,b_)?
+    assert d.bad && d.json.contains("Hash Join -> Nested Loop") && d.json.contains("Index Scan -> Seq Scan")
+    assert !drift(a,a)?.bad
+    assert (try drift(a,document("[]")?)) is .Err(_)
+}
+
+test "v280: verify modes, redacted handle and invalid combinations" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Settings {}
+        let dry = run(s,["verify","--mode=dry-run","--json"])
+        let doc = document(dry.out)?
+        let receipt = doc.get_view("receipt") ?? fail invalid()
+        assert bsafe.handle.decode_envelope(receipt.encode())?.ok
+        assert run(s,["verify","--mode","fixture","--confirm-remote"]).code == 2
+        assert run(s,["verify","--mode","fixture","--target","host"]).code == 2
+        assert run(s,["verify","--mode","remote"]).code == 2
+        assert run(s,["verify","--mode","invalid"]).code == 2
+        assert run(s,["pg","analyze","--schema","foo"]).code == 2
+        assert run(s,["pg","plan-drift","--baseline","a"]).code == 2
+    }
+}
+
+test "v280: dry-run applies local audits without exporting contents" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcloud-verify-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let s = Settings { root: tmp.path() }
+        std.sys.write_text(tmp.join("bcloud.toml")?,"required_env_keys = [\"REGION\"]")?
+        std.sys.write_text(tmp.join("settings.json")?,r#"{"key":"withheldvalue"}"#)?
+        std.sys.write_text(tmp.join("query.sql")?,"DELETE FROM events WHERE key = 'withheldvalue'")?
+        std.sys.write_text(tmp.join("file.bicep")?,"param password string = 'withheldvalue'")?
+        for target in ["env:settings.json","sql:query.sql","bicep:."] {
+            let o = run(s,["verify","--mode=dry-run","--target",target.clone(),"--json"])
+            assert o.code == 1 && !o.out.contains("withheldvalue")
+        }
+        std.sys.write_text(tmp.join("bcloud.toml")?,"wrong = true")?
+        assert run(s,["verify","--mode=dry-run"]).code == 1
+        assert run(s,["verify","--mode=fixture"]).code == 0
+    }
+}
+
+test "v280: sensitive index names, trace boundaries and plan-only text" {
+    let line = r#"{"sql":"SELECT id FROM people WHERE pin = 3","call_site":"unknownsite","request_id":"one","table_rows":5000,"plan":{"Node Type":"Seq Scan","Relation Name":"people","Plan Rows":1,"Filter":"pin = 3"}}"#
+    let r = analyze_text("$line\n$line\n${line.replace("one","two")}",Map.new<str,Width>(),["pin"])?
+    assert !r.json.contains("CREATE INDEX") && !r.json.contains("unknownsite") && r.json.contains("\"n_plus_one\":false")
+    let wrong = analyze_text(line.replace("pin = 3\"}}","hidden = 3\"}}"),Map.new<str,Width>(),[])?
+    assert !wrong.json.contains("hidden") && !wrong.json.contains("CREATE INDEX")
+}

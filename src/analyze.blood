@@ -1,0 +1,157 @@
+namespace bcloud.app
+
+priv fn simple_name(x: str, extra: Vec<str>) -> bool {
+    if x == "" || x.len() > 63 || !std.text.is_ascii_lower(x.byte(0)) { return false }
+    for i in 0..x.len() {
+        let c = x.byte(i)
+        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '_') { return false }
+    }
+    !bcloud.names.is_sensitive(x,extra) && !bcloud.clean.looks_random(x,true)
+}
+
+priv fn fingerprint(t: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    let i = 0u64
+    while i < t.len() {
+        let x = t[i].clone()
+        i += 1
+        if x == "in" && at(t,i) == "(" {
+            let j = i+1
+            while j < t.len() && bcloud.names.one_of(t[j],["$?",",","-","+","null"]) { j += 1 }
+            if j > i+1 && at(t,j) == ")" { parts.push("IN ($...)"); i = j+1; continue }
+        }
+        if (x == "-" || x == "+") && at(t,i) == "$?" && (i == 1 || bcloud.names.one_of(t[i-2],["=",",","(","select",">","<"])) { continue }
+        if bcloud.names.one_of(x,["select","from","as","where","and","or","not","in","is","null","join","on","inner","left","right","outer","full","cross","group","by","having","order","asc","desc","limit","offset","insert","into","values","update","set","delete","returning","with","union","all","distinct","count","sum","min","max","avg","$?","(",")","[","]","::",".",",","*","=","<",">","<=",">=","<>","!=","+","-","/","like","ilike"]) {
+            parts.push(x)
+        } else { parts.push("id_${label(x)}") }
+    }
+    std.text.join(parts," ")
+}
+
+priv struct Group {
+    shape: str, site: str, times: Vec<f64> = [], total: f64 = 0.0, rows: f64 = 0.0,
+    scans: Vec<str> = [], traces: Map<str,u64> = Map.new<str,u64>(), peak: u64 = 0,
+}
+
+// The index hint is the only output that can include clear identifiers.
+// Validate the base table and column against the guarded query, never the plan alone.
+priv fn query_column(log: std.json.Value, table: str, col: str, extra: Vec<str>) -> bool {
+    let sql = field(log,"sql")
+    if sql == "" { sql = field(log,"query") }
+    let plan = bcloud.sql.plan(sql,extra) catch { bcloud.sql.Refused { .. } => return false }
+    for source in plan.tables {
+        if source.name != table { continue }
+        for ref in plan.refs {
+            if ref.name == col && (ref.range == source.range || (ref.range == "" && plan.tables.len() == 1)) { return true }
+        }
+    }
+    false
+}
+
+priv fn scan_context(node: std.json.Value, log: std.json.Value, t: Vec<str>, schema: Map<str,Width>, extra: Vec<str>) -> str fails { Failure } {
+    let table = field(node,"Relation Name")
+    let kept = metric(node,"Plan Rows",metric(node,"Actual Rows",0.0)?)?
+    let removed = metric(node,"Rows Removed by Filter",0.0)?
+    let measured = metric(node,"Actual Rows",kept)?
+    let observed = if removed > 0.0 { measured+removed } else { 0.0 }
+    let rows = metric(node,"Relation Rows",metric(node,"Table Rows",metric(log,"table_rows",metric(log,"relation_rows",observed)?)?)?)?
+    let selective = (node.get_view("Plan Rows").is_some() || node.get_view("Actual Rows").is_some()) && rows > 0.0 && kept*10.0 <= rows
+    let benign = rows > 0.0 && rows < 1000.0
+    let why = if benign { "tiny lookup table" } else if rows == 0.0 { "unknown relation size" } else if !selective { "broad scan" } else { "selective filter on large table, check for a missing index" }
+    let suggestion: str = ""
+    // A plan may hold injected relation names or literal text. Only suggest a
+    // simple equality present in the logged query, with schema corroboration if supplied.
+    if selective && !benign && simple_name(table,extra) && t.contains(table) {
+        let filter = field(node,"Filter")
+        let words = if filter == "" { t.clone() } else {
+            let items = tokens(filter,false) ?? []
+            if items.is_empty() { [] } else { items[0].clone() }
+        }
+        for i in 0..words.len() {
+            let col = words[i].clone()
+            if !simple_name(col,extra) || !t.contains(col) || at(words,i+1) != "=" || at(words,i+2) != "$?" { continue }
+            if !schema.is_empty() && !schema.contains("$table.$col") && !schema.contains("public.$table.$col") { continue }
+            if !query_column(log,table,col,extra) { continue }
+            suggestion = "CREATE INDEX CONCURRENTLY ON \"$table\" (\"$col\");"
+            break
+        }
+    }
+    "{\"relation_rows\":$rows,\"plan_rows\":$kept,\"selective\":$selective,\"benign\":$benign,\"reason\":\"$why\",\"suggestion\":${bcloud.clean.quote(suggestion)}}"
+}
+
+priv fn scan_nodes(node: std.json.Value, log: std.json.Value, t: Vec<str>, schema: Map<str,Width>, extra: Vec<str>, depth: u64, mut g: Group) fails { Failure } {
+    if depth > 64 { fail invalid() }
+    let kind = field(node,"Node Type")
+    if kind == "Seq Scan" || kind == "Parallel Seq Scan" {
+        let scan = scan_context(node,log,t,schema,extra)?
+        if !g.scans.contains(scan) { g.scans.push(scan) }
+    }
+    if node.get_view("Plans") is .Some(kids) {
+        if !kids.is_array() { fail invalid() }
+        for i in 0..kids.len() { scan_nodes(kids.at_view(i) ?? fail invalid(),log,t,schema,extra,depth+1,mut g)? }
+    }
+}
+
+priv struct Groups { index: Map<str,u64>, items: Vec<Group> }
+
+priv fn record(mut groups: Groups, t: Vec<str>, log: std.json.Value, schema: Map<str,Width>, extra: Vec<str>) fails { Failure } {
+    let shape = fingerprint(t)
+    let site = label(field(log,"call_site"))
+    let key = "$site:$shape"
+    let i = groups.index.get(key) ?? groups.items.len()
+    if i == groups.items.len() {
+        let _ = groups.index.insert(key,i)
+        groups.items.push(Group { shape,site })
+    }
+    let ms = metric(log,"duration_ms",metric(log,"elapsed_ms",metric(log,"ms",0.0)?)?)?
+    groups.items[i].times.push(ms)
+    groups.items[i].total += ms
+    groups.items[i].rows += metric(log,"rows",0.0)?
+    let trace = field(log,"request_id")
+    if trace == "" { trace = field(log,"trace_id") }
+    let hits = (groups.items[i].traces.get(trace) ?? 0)+1
+    let _ = groups.items[i].traces.insert(trace,hits)
+    if hits > groups.items[i].peak { groups.items[i].peak = hits }
+    let key_plan = if log.get_view("plan").is_some() { "plan" } else { "Plan" }
+    if log.get_view(key_plan) is .Some(p) {
+        scan_nodes(root_plan(p,0)?,log,t,schema,extra,0,mut groups.items[i])?
+    }
+}
+
+priv fn summarize_groups(move groups: Groups) -> Result_ fails { Failure } {
+    let docs: Vec<str> = []
+    for g in move groups.items {
+        let times = g.times.clone()
+        times.sort_by({ (a: f64, z: f64) -> std.Ordering => if a < z { .Less } else if a > z { .Greater } else { .Equal } })
+        let n = times.len()
+        let p95 = times[n-1-n/20]
+        let repeated = g.peak >= 3
+        let tip = if repeated { "batch keys with ANY or use a JOIN" } else { "" }
+        docs.push("{\"fingerprint\":${bcloud.clean.quote(g.shape)},\"call_site\":\"${g.site}\",\"count\":$n,\"total_ms\":${g.total},\"p95_ms\":$p95,\"rows_avg\":${g.rows/n.to_f64()},\"n_plus_one\":$repeated,\"fan_out_count\":${g.peak},\"suggestion\":\"$tip\",\"seq_scans\":[${std.text.join(g.scans,",")}]}")
+    }
+    if docs.is_empty() { fail invalid() }
+    report("{\"ok\":true,\"groups\":[${std.text.join(docs,",")}]}",false)?
+}
+
+priv fn analyze_text(source: str, schema: Map<str,Width>, extra: Vec<str>) -> Result_ fails { Failure } {
+    let groups = Groups { index: Map.new<str,u64>(), items: [] }
+    if source.trim().starts_with("{") {
+        for line in source.lines() {
+            if line.trim() == "" { continue }
+            let log = document(line)?
+            let sql = field(log,"sql")
+            if sql == "" { sql = field(log,"query") }
+            let batch = tokens(sql,false)?
+            if batch.len() != 1 { fail invalid() }
+            record(mut groups,batch[0],log,schema,extra)?
+        }
+    } else {
+        for t in tokens(source,false)? { record(mut groups,t,std.json.Value.Null,schema,extra)? }
+    }
+    summarize_groups(move groups)?
+}
+
+pub fn analyze(s: Settings, file: str, schema_path: str) -> Result_ needs { std.sys.Fs } fails { Failure } {
+    let schema = if schema_path == "" { Map.new<str,Width>() } else { schema_widths(input(s,schema_path)?)? }
+    analyze_text(input(s,file)?,schema,config(s)?.sensitive_columns)?
+}

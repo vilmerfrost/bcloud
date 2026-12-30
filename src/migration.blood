@@ -1,0 +1,233 @@
+namespace bcloud.app
+
+// Keep schema names internal. Reports refer to statements by ordinal.
+priv struct Width { family: str = "", size: u64 = 0, scale: u64 = 0 }
+
+priv fn width(t: Vec<str>, start: u64) -> Width fails { Failure } {
+    let i = start
+    if at(t, i) == "character" && at(t, i+1) == "varying" { i += 1 }
+    let kind = at(t, i)
+    let w = match kind {
+        "text" | "varchar" | "varying" | "character" | "char" => Width { family: "varchar" },
+        "numeric" | "decimal" => Width { family: "numeric" },
+        "bigint" | "int8" => Width { family: "integer", size: 64 },
+        "int" | "integer" | "int4" => Width { family: "integer", size: 32 },
+        "smallint" | "int2" => Width { family: "integer", size: 16 },
+        _ => Width {},
+    }
+    if w.family != "" && at(t,i+1) == "(" {
+        w.size = std.num.parse_u64(at(t,i+2)) ?? fail invalid()
+        if at(t,i+3) == "," { w.scale = std.num.parse_u64(at(t,i+4)) ?? fail invalid() }
+        if w.size == 0 || w.scale > w.size { fail invalid() }
+    }
+    w
+}
+
+priv fn type_label(w: Width) -> str {
+    if w.family == "integer" { return if w.size == 64 { "BIGINT" } else if w.size == 32 { "INT" } else { "SMALLINT" } }
+    if w.size == 0 { return "unbounded" }
+    if w.family == "numeric" { return "NUMERIC(${w.size},${w.scale})" }
+    "VARCHAR(${w.size})"
+}
+
+priv fn narrower(old: Width, next: Width) -> bool {
+    if old.family != next.family || next.size == 0 { return false }
+    old.size == 0 || next.size-next.scale < old.size-old.scale || next.scale < old.scale
+}
+
+// Split only at top-level commas, preserving type modifiers and expressions.
+priv fn clauses(t: Vec<str>, start: u64, end: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let depth = 0u64
+    let pos = start
+    for i in start..end {
+        if t[i] == "(" { depth += 1 }
+        if t[i] == ")" && depth > 0 { depth -= 1 }
+        if depth == 0 && t[i] == "," { out.push(t.slice(pos,i)); pos = i+1 }
+    }
+    if pos < end { out.push(t.slice(pos,end)) }
+    out
+}
+
+priv fn relation(t: Vec<str>, mut i: u64) -> str fails { Failure } {
+    if at(t,i) == "if" { i += if at(t,i+1) == "not" { 3 } else { 2 } }
+    if at(t,i) == "only" { i += 1 }
+    let table = ident(t,i)
+    if at(t,i+1) == "." { table = "$table.${ident(t,i+2)}"; i += 2 }
+    if i >= t.len() { fail invalid() }
+    i += 1
+    table
+}
+
+priv fn schema_widths(source: str) -> Map<str,Width> fails { Failure } {
+    let out = Map.new<str,Width>()
+    for t in tokens(source,true)? {
+        if at(t,0) != "create" || at(t,1) != "table" { continue }
+        let i = 2u64
+        let table = relation(t,mut i)?
+        if at(t,i) != "(" || at(t,t.len()-1) != ")" { fail invalid() }
+        for col in clauses(t,i+1,t.len()-1) {
+            if col.len() < 2 { fail invalid() }
+            let _ = out.insert("$table.${ident(col,0)}",width(col,1)?)
+        }
+    }
+    out
+}
+
+priv struct Review {
+    hazards: Vec<str> = [], sentinels: Vec<str> = [], incompatible: bool = false,
+    rewrite: bool = false, lock: u64 = 0, statement: u64 = 0, checked: u64 = 0,
+}
+
+priv fn Review.warn(mut r: Review, reason: str, breaks: bool) {
+    let item = "${r.statement}: $reason"
+    if !r.hazards.contains(item) { r.hazards.push(item) }
+    if breaks { r.incompatible = true }
+}
+
+priv fn Review.saw(mut r: Review, kind: str) {
+    if !r.sentinels.contains(kind) { r.sentinels.push(kind.clone()) }
+}
+
+priv fn sample(v: std.json.Value, w: Width, required: bool, mut r: Review) {
+    r.checked += 1
+    if v.is_null() {
+        r.saw("null")
+        if required { r.warn("null violates NOT NULL",true) }
+        return
+    }
+    let raw = v.as_str() ?? v.encode()
+    match std.text.ascii_lower_str(raw) {
+        "" => r.saw("empty_string"),
+        "0" => r.saw("zero"),
+        "-1" => r.saw("minus_one"),
+        "nan" => r.saw("NaN"),
+        _ => (),
+    }
+    if w.family == "varchar" && w.size > 0 {
+        let n = 0u64
+        for _ in raw.chars() { n += 1 }
+        if n == w.size { r.saw("max_length") }
+        if n > w.size { r.warn("payload exceeds character width",true) }
+    } else if w.family == "integer" {
+        let n = std.num.parse_i64(raw) catch { _ => { r.warn("invalid integer payload",true); return } }
+        if (w.size == 32 && (n < -2147483648 || n > 2147483647)) || (w.size == 16 && (n < -32768 || n > 32767)) {
+            r.warn("payload exceeds integer range",true)
+        }
+    } else if w.family == "numeric" {
+        let value = if raw.starts_with("-") { raw[1..].clone() } else { raw.clone() }
+        let parts = value.split(".")
+        if parts.len() > 2 || value == "" || value == "." { r.warn("invalid decimal payload",true); return }
+        for p in parts {
+            for j in 0..p.len() { if !std.text.is_ascii_digit(p.byte(j)) { r.warn("invalid decimal payload",true); return } }
+        }
+        let first_digit = 0u64
+        while first_digit < parts[0].len() && parts[0].byte(first_digit) == '0' { first_digit += 1 }
+        if w.size > 0 && (parts[0].len()-first_digit > w.size-w.scale || at(parts,1).len() > w.scale) {
+            r.warn("payload exceeds precision or scale",true)
+        }
+    }
+}
+
+priv fn samples(v: std.json.Value, table: str, col: str, w: Width, required: bool, mut r: Review) fails { Failure } {
+    if v.is_null() { return }
+    let rows = v.get_view(table) ?? v.get_view("rows") ?? v
+    if rows.is_array() {
+        for j in 0..rows.len() {
+            let row = rows.at_view(j) ?? fail invalid()
+            if !row.is_object() { fail invalid() }
+            if row.get_view(col) is .Some(x) { sample(x,w,required,mut r) }
+        }
+    } else if rows.is_object() {
+        if rows.get_view(col) is .Some(x) {
+            if x.is_array() {
+                for j in 0..x.len() { if x.at_view(j) is .Some(val) { sample(val,w,required,mut r) } }
+            } else { sample(x,w,required,mut r) }
+        }
+    } else { fail invalid() }
+}
+
+priv fn alter(t: Vec<str>, table: str, mut schema: Map<str,Width>, payload: std.json.Value, mut r: Review) fails { Failure } {
+    let op = at(t,0)
+    if op == "drop" { r.warn(if at(t,1) == "constraint" { "DROP CONSTRAINT" } else { "DROP COLUMN" },true); return }
+    if op == "rename" { r.warn("rename breaks existing names",true); return }
+    if op != "add" && op != "alter" { r.warn("unclassified ALTER TABLE",true); return }
+    let i = if at(t,1) == "column" { 2u64 } else { 1u64 }
+    if at(t,i) == "if" { i += 3 }
+    let col = ident(t,i)
+    i += 1
+    if i >= t.len() { fail invalid() }
+    let key = "$table.$col"
+    let old = schema.get(key) ?? schema.get("public.$key") ?? Width {}
+    let required = std.text.join(t," ").contains(" not null") || std.text.join(t," ").contains(" primary key")
+    let next = old.clone()
+    if op == "add" {
+        next = width(t,i)?
+        if required && (!t.contains("default") || std.text.join(t," ").contains("default null")) {
+            r.warn("ADD COLUMN NOT NULL without usable default",true)
+        }
+        if col == "constraint" || t.contains("unique") || t.contains("references") || t.contains("check") || t.contains("primary") { r.warn("new constraint requires review",true) }
+    } else if at(t,i) == "type" || at(t,i+2) == "type" {
+        i += if at(t,i) == "type" { 1 } else { 3 }
+        if i >= t.len() { fail invalid() }
+        next = width(t,i)?
+        r.rewrite = true
+        r.warn("ALTER COLUMN TYPE possible rewrite",old.family == "" || old.family != next.family || t.contains("using"))
+        if narrower(old,next) { r.warn("${next.family} narrowing ${type_label(old)} -> ${type_label(next)}",true) }
+    } else if required && t.contains("set") { r.warn("SET NOT NULL",true) }
+    else { r.warn("column contract changed",true) }
+    samples(payload,table,col,next,required,mut r)?
+    let _ = schema.insert(key,move next)
+}
+
+priv fn review(source: str, mut schema: Map<str,Width>, payload: std.json.Value, live: bool) -> Result_ fails { Failure } {
+    let r = Review {}
+    for t in tokens(source,true)? {
+        r.statement += 1
+        let op = t[0].clone()
+        let kind = at(t,1)
+        if op == "alter" && kind == "table" {
+            r.lock = 2
+            let i = 2u64
+            let table = relation(t,mut i)?
+            if i >= t.len() { fail invalid() }
+            for clause in clauses(t,i,t.len()) { alter(clause,table,mut schema,payload,mut r)? }
+        } else if op == "create" && (kind == "index" || (kind == "unique" && at(t,2) == "index")) {
+            if at(t,if kind == "unique" { 3 } else { 2 }) != "concurrently" { r.lock = std.num.max(r.lock,1); r.warn("CREATE INDEX without CONCURRENTLY blocks writes",false) }
+            if kind == "unique" { r.warn("unique index restricts writes",true) }
+        } else if (op == "drop" && kind == "table") || op == "truncate" || op == "lock" {
+            r.lock = 2
+            r.warn(if op == "drop" { "DROP TABLE" } else if op == "lock" { "LOCK TABLE" } else { "TRUNCATE" },op != "lock")
+        } else if !(op == "create" && kind == "table") && op != "begin" && op != "commit" {
+            r.warn("unclassified statement",true)
+        }
+    }
+    if r.statement == 0 { fail invalid() }
+    let lock = if r.lock == 2 { "ACCESS EXCLUSIVE" } else if r.lock == 1 { "SHARE" } else { "none flagged" }
+    let ok = !r.incompatible
+    let score: u64 = if ok { 100 } else { 0 }
+    report("{\"ok\":$ok,\"compatible\":$ok,\"compatibility_score\":$score,\"lock_level\":\"$lock\",\"rewrite_risk\":${r.rewrite},\"hazards\":${bcloud.clean.quote_all(r.hazards)},\"samples_checked\":${r.checked},\"sentinels\":${bcloud.clean.quote_all(r.sentinels)},\"catalog_checked\":$live}",!ok)?
+}
+
+pub struct Migration { pub file: str, pub before: str = "", pub sample_path: str = "", pub dsn: str = "" }
+
+pub fn migrate(s: Settings, request: Migration) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
+    let Migration { file, before, sample_path, dsn } = request
+    let source = input(s,file)?
+    let schema = if before == "" { Map.new<str,Width>() } else { schema_widths(input(s,before)?)? }
+    let payload = if sample_path == "" { std.json.Value.Null } else { document(input(s,sample_path)?)? }
+    if sample_path != "" && !payload.is_array() && !payload.is_object() { fail invalid() }
+    if dsn != "" {
+        let db = database(s,PgCall { dsn: dsn.clone() })?
+        let cfg = config(s)?
+        let cols = try {
+            bcloud.pg.check_host(db,[])?
+            bcloud.pg.schema(db,cfg,"")?
+        } catch { _ => fail Failure { code: "catalog", why: "local schema inspection failed" } }
+        for c in cols {
+            let types = tokens(c.data_type,true)?
+            if !types.is_empty() { let _ = schema.insert("${c.table}.${c.name}",width(types[0],0)?) }
+        }
+    }
+    review(source,mut schema,payload,dsn != "")?
+}

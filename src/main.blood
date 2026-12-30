@@ -37,6 +37,7 @@ priv fn telemetry_command(args: Vec<str>) -> str {
         "--help" | "-h" | "help" => "help",
         "--version" => "version",
         "pg" => "pg",
+        "verify" => "verify",
         "docker" => "docker",
         "bicep" => "bicep",
         "env-audit" => "env-audit",
@@ -48,7 +49,7 @@ priv fn telemetry_command(args: Vec<str>) -> str {
 }
 
 priv fn run_counted(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
-    needs { bcloud.torture.World, std.sys.Stdio, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    needs { bcloud.torture.World, std.sys.Stdio, std.os.Libc, btelemetry.TelemetrySys }
 {
     provide { CountStdout(total) } {
         let s = bcloud.app.Settings { database_url: setting("DATABASE_URL"), docker_host: setting("DOCKER_HOST"), home: setting("HOME"), off: setting("BCLOUD_OFF") == "1" }
@@ -86,7 +87,7 @@ pub fn main() -> u8 {
 }
 
 priv fn run_measured(args: Vec<str>) -> u8
-    needs { bcloud.torture.World, std.sys.Stdio, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    needs { bcloud.torture.World, std.sys.Stdio, std.os.Libc, btelemetry.TelemetrySys }
 {
     let span = btelemetry.begin("bcloud", telemetry_command(args))
     let total = std.sync.Atomic.new(0u64)

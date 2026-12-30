@@ -1,0 +1,51 @@
+namespace bcloud.app
+
+priv fn invalid() -> Failure { Failure { code: "bad_input", why: "invalid or unsupported analysis input" } }
+
+priv fn input(s: Settings, path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    if path == "" { fail usage("a file path is required") }
+    let file = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy.default(), s.root, path, 8_388_608) catch {
+        _ => fail Failure { code: "file_refused", why: "expected a readable file below the root (up to 8 MiB)" }
+    }
+    let data = std.text.from_utf8(file.bytes) catch { _ => fail invalid() }
+    if data.trim().is_empty() { fail invalid() }
+    data
+}
+
+priv fn document(raw: str) -> std.json.Value fails { Failure } {
+    std.json.Value.parse(raw) catch { _ => fail invalid() }
+}
+
+priv fn report(doc: str, bad: bool) -> Result_ fails { Failure } {
+    Result_ { json: doc.clone(), text: std.json.format_pretty(doc) ?? fail invalid(), bad }
+}
+
+priv fn tokens(source: str, numbers: bool) -> Vec<Vec<str>> fails { Failure } {
+    bcloud.sql.statements(source, numbers) catch { _ => fail invalid() }
+}
+
+priv fn at(t: Vec<str>, i: u64) -> str { if i < t.len() { t[i].clone() } else { "" } }
+
+priv fn ident(t: Vec<str>, i: u64) -> str {
+    let x = at(t, i)
+    if x.starts_with("\"") && x.len() >= 2 { return x[1..x.len()-1].clone() }
+    x
+}
+
+priv fn field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+
+priv fn metric(v: std.json.Value, key: str, fallback: f64) -> f64 fails { Failure } {
+    let .Some(x) = v.get_view(key) else { return fallback }
+    let n = x.as_f64() ?? fail invalid()
+    if !(n >= 0.0 && n <= 1.0e30) { fail invalid() }
+    n
+}
+
+priv fn label(raw: str) -> str {
+    if raw == "" { return "" }
+    let hash = bsafe.handle.scope_hash([raw.clone()])
+    hash[0..16].clone()
+}

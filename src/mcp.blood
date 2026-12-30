@@ -19,6 +19,10 @@ priv fn text(n: str, d: str) -> str { "\"$n\":{\"type\":\"string\",\"description
 
 priv fn tools() -> str {
     std.text.join([
+        tool(Tool { name: "bcloud_pg_migrate_check", about: "Offline migration hazards, payload widths and rolling compatibility. Optional local read-only catalog.", props: r#""file":{"type":"string"},"before":{"type":"string"},"sample_json":{"type":"string"},"dsn":{"type":"string"}"#, required: "\"file\"" }),
+        tool(Tool { name: "bcloud_pg_analyze", about: "Group SQL or JSONL below root, find fan-out and contextual sequential scans.", props: r#""file":{"type":"string"},"schema":{"type":"string"}"#, required: "\"file\"" }),
+        tool(Tool { name: "bcloud_pg_plan_drift", about: "Compare PostgreSQL JSON plans below root for regressions.", props: r#""baseline":{"type":"string"},"candidate":{"type":"string"}"#, required: "\"baseline\",\"candidate\"" }),
+        tool(Tool { name: "bcloud_verify", about: "Built-in fixture, offline dry-run or confirmed read-only PostgreSQL probe with rollback.", props: r#""mode":{"type":"string","enum":["fixture","dry-run","remote"]},"target":{"type":"string","description":"DSN, or dry-run env:FILE, sql:FILE or bicep:DIR"},"confirm_remote":{"type":"boolean","default":false}"#, required: "\"mode\"" }),
         tool(Tool { name: "bcloud_env_audit", about: "Keys and structure of an .env, YAML or JSON file. Never a value.", props: "${text("file", "path below the root")},\"require\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Keys that must be present and nonempty\",\"default\":[]},${text("example", "file whose keys have to be there")}", required: "\"file\"" }),
         tool(Tool { name: "bcloud_env_diff", about: "Compare names in dotenv, Bicep or Compose files. Missing and extra keys in b, never values.", props: "${text("a", "reference file below the root")},${text("b", "file to compare below the root")}", required: "\"a\",\"b\"" }),
         tool(Tool { name: "bcloud_pg_explain", about: "Read-only plans with costs. Each SQL array entry has an isolated transaction and result or error. Never ANALYZE or row data.", props: "\"sql\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":64}],\"description\":\"SELECT, WITH RECURSIVE, JSON operators with literal, parameter or ARRAY operands on the right, casts, DISTINCT ON, AT TIME ZONE, FILTER, OVER, LATERAL\"},$PG_PARAMS,\"warn_seqscan\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Name tables with sequential scans\"},$PG_ARGS", required: "\"sql\"" }),
@@ -87,7 +91,7 @@ test "mcp: PG schemas and batch validation" {
 
 test "mcp: tool schema defaults, named errors and withheld output" {
     let schema = tools()
-    assert std.json.Value.parse("[$schema]")?.len() == 9
+    assert std.json.Value.parse("[$schema]")?.len() == 13
     for part in ["bcloud_pg_explain", "bcloud_env_diff", "bcloud_docker_inspect", "\"default\":100", "\"default\":200", "\"default\":false", "\"default\":[]"] { assert schema.contains(part) }
     let nulls = std.json.Value.parse(r#"{"tail":null,"dir":null,"container":null}"#)?
     assert number_arg(nulls, "tail", 200)? == 200 && text_arg(nulls, "dir")? == ""
@@ -119,8 +123,25 @@ priv fn pg_args(args: std.json.Value) -> bcloud.app.PgCall fails { bcloud.app.Fa
     bcloud.app.PgCall { dsn: text_arg(args, "dsn")?, params, url_env: text_arg(args, "url_env")?, env_file: text_arg(args, "env_file")?, key: text_arg(args, "key")?, max_rows: number_arg(args, "max_rows", 100)? }
 }
 
-priv fn call(s: bcloud.app.Settings, name: str, args: std.json.Value) -> bcloud.app.Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { bcloud.app.Failure } {
+priv fn call(s: bcloud.app.Settings, name: str, args: std.json.Value) -> bcloud.app.Result_ needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { bcloud.app.Failure } {
     match name {
+        "bcloud_pg_migrate_check" => {
+            known_args(args,["file","before","sample_json","dsn"])?
+            bcloud.app.migrate(s,bcloud.app.Migration { file: required_text(args,"file")?, before: text_arg(args,"before")?, sample_path: text_arg(args,"sample_json")?, dsn: text_arg(args,"dsn")? })?
+        }
+        "bcloud_pg_analyze" => {
+            known_args(args,["file","schema"])?
+            bcloud.app.analyze(s,required_text(args,"file")?,text_arg(args,"schema")?)?
+        }
+        "bcloud_pg_plan_drift" => {
+            known_args(args,["baseline","candidate"])?
+            bcloud.app.plan_drift(s,required_text(args,"baseline")?,required_text(args,"candidate")?)?
+        }
+        "bcloud_verify" => {
+            known_args(args,["mode","target","confirm_remote"])?
+            let confirm = if args.get_view("confirm_remote") is .Some(x) { x.as_bool() ?? fail wrong("confirm_remote must be boolean") } else { false }
+            bcloud.app.verify(s,required_text(args,"mode")?,text_arg(args,"target")?,confirm)?
+        }
         "bcloud_env_audit" => {
             known_args(args, ["file", "require", "example"])?
             let wanted: Vec<str> = []
@@ -172,7 +193,7 @@ priv fn tool_reply(id: str, doc: str, failed: bool, mut info: CallInfo) -> str {
 }
 
 /// Answers one line; `.None` for a notification.
-pub fn handle(s: bcloud.app.Settings, line: str) -> Option<str> needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } {
+pub fn handle(s: bcloud.app.Settings, line: str) -> Option<str> needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } {
     let info = CallInfo {}
     handle_tracked(s, line, mut info)
 }
@@ -181,7 +202,7 @@ pub fn handle(s: bcloud.app.Settings, line: str) -> Option<str> needs { std.sys.
 // so validation errors and early JSON-RPC error replies count too.
 priv struct CallInfo { cmd: str = "", code: u8 = 1 }
 
-priv fn handle_tracked(s: bcloud.app.Settings, line: str, mut info: CallInfo) -> Option<str> needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } {
+priv fn handle_tracked(s: bcloud.app.Settings, line: str, mut info: CallInfo) -> Option<str> needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } {
     let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => return .Some(problem("null", -32700, "that is not JSON")) }
     if !v.is_object() { return .Some(problem("null", -32600, "that is not one JSON-RPC request")) }
     let id: str = ""
@@ -204,6 +225,10 @@ priv fn handle_tracked(s: bcloud.app.Settings, line: str, mut info: CallInfo) ->
             let name = if params.get_view("name") is .Some(p) { p.as_str() ?? "" } else { "" }
             let args = if params.get_view("arguments") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
             info.cmd = match name {
+                "bcloud_pg_migrate_check" => "mcp-pg-migrate-check",
+                "bcloud_pg_analyze" => "mcp-pg-analyze",
+                "bcloud_pg_plan_drift" => "mcp-pg-plan-drift",
+                "bcloud_verify" => "mcp-verify",
                 "bcloud_env_audit" => "mcp-env-audit",
                 "bcloud_pg_query" => "mcp-pg-query",
                 "bcloud_pg_explain" => "mcp-pg-explain",
@@ -219,7 +244,7 @@ priv fn handle_tracked(s: bcloud.app.Settings, line: str, mut info: CallInfo) ->
             let (doc, bad) = if s.off { ("{\"ok\":true,\"disabled\":true}", false) } else {
                 try {
                     let result = call(s, name, args)?
-                    (result.json.clone(), name == "bcloud_pg_explain" && result.bad)
+                    (result.json.clone(), bcloud.names.one_of(name,["bcloud_pg_explain","bcloud_pg_migrate_check","bcloud_pg_plan_drift","bcloud_verify"]) && result.bad)
                 } catch { e => (bcloud.app.error_json(e), true) }
             }
             return .Some(tool_reply(id, doc, bad, mut info))

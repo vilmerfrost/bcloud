@@ -1,4 +1,4 @@
-# CLAUDE.md: `bcloud` v2.7.0
+# CLAUDE.md: `bcloud` v2.8.0
 
 Build with Blood 0.0.28. Check `bcloud --version`, `bcloud bicep --help` and `bcloud bicep audit . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
@@ -12,7 +12,7 @@ Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit -
 Global `--root` and `--json` work before or after commands, including `mcp` and `torture-check`.
 Valued options accept `--flag=value`. Only `pg query` takes `--max-rows`.
 
-For all pg commands accept a PostgreSQL URI, a keyword DSN, an environment variable name, `--dsn auto` for btest or `--dsn env` for PGHOST, PGPORT, PGDATABASE and PGUSER. Test `postgresql:///shop?host=/tmp/pg&port=5432` and `host=/tmp/pg dbname=shop`. Connect to the socket in that directory. Check the effective host after parsing. Expose only host, port, database and a reconstructed DSN in JSON target metadata. Keep credentials, options and application names out of receipts.
+For query, explain and schema accept a PostgreSQL URI, a keyword DSN, an environment variable name, `--dsn auto` for btest or `--dsn env` for PGHOST, PGPORT, PGDATABASE and PGUSER. Test `postgresql:///shop?host=/tmp/pg&port=5432` and `host=/tmp/pg dbname=shop`. Connect to the socket in that directory. Check the effective host after parsing. Expose only host, port, database and a reconstructed DSN in JSON target metadata. Keep credentials, options and application names out of receipts.
 
 Keep query and explain on one parser. Allow built-in casts and arrays, JSON operators, DISTINCT ON, AT TIME ZONE, INTERVAL, CASE, COALESCE, NULLIF, FILTER, OVER and LATERAL subqueries. Check each WITH or WITH RECURSIVE body as SELECT or VALUES, including every set arm. Reject writes and unknown calls before connecting. Bind each repeated `--param VALUE` in order with the wire protocol. Reject gaps and mismatches with exit 2. Repeat `--sql` for isolated explains, one connection per statement. MCP uses `dsn`, `params` and a string or array for explain's `sql`. Preserve indexed success and error receipts.
 
@@ -34,5 +34,14 @@ Try all resolved addresses after host checks. Keep PostgreSQL frame limits and r
 2. Follow [AGENTS.md](AGENTS.md). User guide: [README.md](README.md).
 3. **0% Python**, functions at 450 lines or less, `provide { std.sys.Host }` in `src/main.blood` and tests only.
 4. **Allowlists only.** Never swap one for a list of forbidden things. No text from outside in an error.
-5. **Gate:** `blood check && blood lint && blood test`, then `./bcloud torture-check --all` (`15/15`, `0` bytes leaked), then
+5. **Gate:** `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test`, then `./bcloud torture-check --all` (`18/18`, `0` bytes leaked), then
    `bsynth scan --repo . --json`.
+
+## Offline analysis and verification
+
+Keep the offline tokenizer separate from execution. Only the SQL guard may authorize a live query.
+Use pinned inputs below the root. Keep query literals, call sites, sample values and server-only plan text out of reports.
+For migration checks, use local catalog reads only when a DSN is explicit. Never apply DDL.
+Keep fixture checks pure and dry runs free of network capabilities. Validate the V04 receipt after redaction.
+Require explicit confirmation for remote verification and check rollback before reporting success.
+Exercise all thirteen MCP schemas and the CLI. Keep torture checks 16–18 and time the five offline commands in fresh processes with the examples in README.md. Target under one second each.

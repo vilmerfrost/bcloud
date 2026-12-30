@@ -1,0 +1,32 @@
+namespace bcloud.sql
+
+// Analysis only. Never pass these lossy tokens to a session or the execution parser.
+pub fn statements(source: str, numbers: bool) -> Vec<Vec<str>> fails { Refused } {
+    let batches: Vec<Vec<str>> = []
+    let words: Vec<str> = []
+    let depth = 0u64
+    let i = skip_space(source, 0)?
+    while i < source.len() {
+        let end = i
+        let tok = lex_one(source, i, mut end)?
+        i = skip_space(source, end)?
+        if tok.kind == .Text || tok.kind == .Param || (!numbers && tok.kind == .Number) {
+            words.push("$?")
+        } else if tok.kind == .Quoted {
+            words.push("\"${tok.text}\"")
+        } else if tok.text == ";" {
+            if depth != 0 { fail Refused { why: "unbalanced SQL" } }
+            if !words.is_empty() { batches.push(move words); words = [] }
+        } else {
+            if tok.text == "(" { depth += 1 }
+            if tok.text == ")" {
+                if depth == 0 { fail Refused { why: "unbalanced SQL" } }
+                depth -= 1
+            }
+            words.push(tok.text.clone())
+        }
+    }
+    if depth != 0 { fail Refused { why: "unbalanced SQL" } }
+    if !words.is_empty() { batches.push(move words) }
+    batches
+}

@@ -1,0 +1,29 @@
+namespace bcloud.pg
+
+// A fixed probe, independent of all caller-supplied SQL. A failed operation
+// closes the connection via defer and never produces a success receipt.
+const PROBE: str = "SHOW transaction_read_only"
+const CLEANUP: str = "ROLLBACK"
+
+pub fn probe_steps() -> Vec<str> {
+    ["connect",SETUP.clone(),PROBE.clone(),BEGIN.clone(),PROBE.clone(),CLEANUP.clone(),"terminate"]
+}
+
+priv fn probe_now(dsn: Dsn, cfg: bcloud.config.Config) needs { std.sys.Dns, std.sys.Net, std.sys.Unix, std.sys.Random } fails { PgError } {
+    let fd = connect(dsn)?
+    defer std.sys.Net.close_quiet(move fd)
+    let s = session(cfg)
+    open(fd,mut s,dsn)?
+    let rows = ask(fd,mut s,PROBE)?
+    let _ = ask(fd,mut s,CLEANUP)?
+    send(fd,'X',b"")?
+    if rows.len() != 1 || text_at(rows[0],0) != "on" { fail broken("read-only probe failed") }
+}
+
+pub fn probe(dsn: Dsn, cfg: bcloud.config.Config) needs { std.sys.Dns, std.sys.Net, std.sys.Unix, std.sys.Random, std.tasks.Tasks } fails { PgError } {
+    check_host(dsn,cfg.allowed_db_hosts)?
+    try { with_timeout(std.time.seconds(LIMIT_SECONDS)) { probe_now(dsn,cfg)? } } catch {
+        std.tasks.Timeout { .. } => fail PgError { code: "timeout", why: "database timeout" },
+        _ => ?,
+    }
+}

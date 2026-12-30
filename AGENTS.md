@@ -1,4 +1,4 @@
-# AGENTS.md: `bcloud` v2.7.0
+# AGENTS.md: `bcloud` v2.8.0
 
 Build with Blood 0.0.28. Check `bcloud --version`, `bcloud bicep --help` and `bcloud bicep audit . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
@@ -13,7 +13,7 @@ Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit -
 Global `--root` and `--json` work before or after commands, including `mcp` and `torture-check`.
 Valued options accept `--flag=value`. Only `pg query` takes `--max-rows`.
 
-For all pg commands accept a PostgreSQL URI, a keyword DSN, an environment variable name, `--dsn auto` for btest or `--dsn env` for PGHOST, PGPORT, PGDATABASE and PGUSER. Test `postgresql:///shop?host=/tmp/pg&port=5432` and `host=/tmp/pg dbname=shop`. Connect to the socket in that directory. Check the effective host after parsing. Expose only host, port, database and a reconstructed DSN in JSON target metadata. Keep credentials, options and application names out of receipts.
+For query, explain and schema accept a PostgreSQL URI, a keyword DSN, an environment variable name, `--dsn auto` for btest or `--dsn env` for PGHOST, PGPORT, PGDATABASE and PGUSER. Test `postgresql:///shop?host=/tmp/pg&port=5432` and `host=/tmp/pg dbname=shop`. Connect to the socket in that directory. Check the effective host after parsing. Expose only host, port, database and a reconstructed DSN in JSON target metadata. Keep credentials, options and application names out of receipts.
 
 Keep query and explain on one parser. Allow built-in casts and arrays, JSON operators, DISTINCT ON, AT TIME ZONE, INTERVAL, CASE, COALESCE, NULLIF, FILTER, OVER and LATERAL subqueries. Check each WITH or WITH RECURSIVE body as SELECT or VALUES, including every set arm. Reject writes and unknown calls before connecting. Bind each repeated `--param VALUE` in order with the wire protocol. Reject gaps and mismatches with exit 2. Repeat `--sql` for isolated explains, one connection per statement. MCP uses `dsn`, `params` and a string or array for explain's `sql`. Preserve indexed success and error receipts.
 
@@ -55,7 +55,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 | `src/env_audit.blood`, `src/env_diff.blood`, `src/docker.blood`, `src/bicep.blood` | the other inspectors |
 | `src/clean.blood`, `src/config.blood` | the last step before output, `bcloud.toml` |
 | `src/app.blood`, `src/cli.blood`, `src/mcp.blood`, `src/main.blood` | commands, command line, MCP, the program |
-| `src/mock.blood`, `src/torture.blood` | servers that send secrets, and the 15 checks |
+| `src/mock.blood`, `src/torture.blood` | servers that send secrets, and the 18 checks |
 
 ## Rules for changes
 
@@ -67,14 +67,23 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 ## Dependencies
 
-Fetch the Git pins for `bsafe` and `btelemetry` (both 0.3.0) and Blood's `toml` and `yaml` packages with `blood pkg fetch` before working offline.
+Fetch the Git pins for `bsafe` and `btelemetry` (both 0.4.0) and Blood's `toml` and `yaml` packages with `blood pkg fetch` before working offline.
 Keep the manifest and lockfile together. Compile one `bsafe.fence.CompiledFence` per Bicep walk.
 Keep pinned file reads and limit each environment file exception to the explicitly requested path.
 
 ## Before you commit
 
 ```sh
-blood check && blood lint && blood test
-blood build --release -o ./bcloud && ./bcloud torture-check --all   # 15/15, 0 bytes leaked
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test
+blood build --release -o ./bcloud && ./bcloud torture-check --all   # 18/18, 0 bytes leaked
 bsynth scan --repo . --json
 ```
+
+## Offline analysis and verification
+
+Keep the offline tokenizer separate from execution. Only the SQL guard may authorize a live query.
+Use pinned inputs below the root. Keep query literals, call sites, sample values and server-only plan text out of reports.
+For migration checks, use local catalog reads only when a DSN is explicit. Never apply DDL.
+Keep fixture checks pure and dry runs free of network capabilities. Validate the V04 receipt after redaction.
+Require explicit confirmation for remote verification and check rollback before reporting success.
+Exercise all thirteen MCP schemas and the CLI. Keep torture checks 16–18 and time the five offline commands in fresh processes with the examples in README.md. Target under one second each.
