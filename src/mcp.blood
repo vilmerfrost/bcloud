@@ -6,7 +6,7 @@ namespace bcloud.mcp
 pub const MAX_LINE: u64 = 1_048_576
 const VERSIONS: [str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
-const PG_PARAMS: str = r#""params":{"type":"array","items":{"type":"string"},"maxItems":256,"description":"Text binds for $1, $2, ... in order. Shared across a batch."}"#
+const PG_PARAMS: str = r#""params":{"type":["array","null"],"default":[],"items":{"type":"string"},"maxItems":256,"description":"Text binds for $1, $2, ... in order. Shared across a batch. Null means no binds."}"#
 const PG_ARGS: str = r#""dsn":{"type":"string","description":"PostgreSQL URI or keyword DSN (host=/tmp/pg), variable name, auto for btest or env for PGHOST/PGPORT/PGDATABASE/PGUSER. Target metadata omits credentials."},"url_env":{"type":"string","description":"environment variable holding the connection URL","default":"DATABASE_URL"},"env_file":{"type":"string","description":"file with the connection URL"},"key":{"type":"string","description":"key in env_file (defaults to DATABASE_URL)"}"#
 
 priv struct Tool { name: str, about: str, props: str, required: str }
@@ -21,8 +21,8 @@ priv fn tools() -> str {
     std.text.join([
         tool(Tool { name: "bcloud_env_audit", about: "Keys and structure of an .env, YAML or JSON file. Never a value.", props: "${text("file", "path below the root")},\"require\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Keys that must be present and nonempty\",\"default\":[]},${text("example", "file whose keys have to be there")}", required: "\"file\"" }),
         tool(Tool { name: "bcloud_env_diff", about: "Compare names in dotenv, Bicep or Compose files. Missing and extra keys in b, never values.", props: "${text("a", "reference file below the root")},${text("b", "file to compare below the root")}", required: "\"a\",\"b\"" }),
-        tool(Tool { name: "bcloud_pg_explain", about: "Read-only plans with costs. Each SQL array entry has an isolated transaction and result or error. Never ANALYZE or row data.", props: "\"sql\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":64}],\"description\":\"SELECT, WITH RECURSIVE, JSON operators and casts, DISTINCT ON, AT TIME ZONE, FILTER, OVER, LATERAL\"},$PG_PARAMS,\"warn_seqscan\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Name tables with sequential scans\"},$PG_ARGS", required: "\"sql\"" }),
-        tool(Tool { name: "bcloud_pg_query", about: "One reading SQL statement. Sensitive and computed columns come back redacted.", props: "${text("sql", "SELECT, WITH RECURSIVE, EXPLAIN or SHOW. JSON operators, casts, DISTINCT ON, AT TIME ZONE, FILTER, OVER, LATERAL.")},$PG_PARAMS,\"max_rows\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Maximum rows to return\",\"default\":100},$PG_ARGS", required: "\"sql\"" }),
+        tool(Tool { name: "bcloud_pg_explain", about: "Read-only plans with costs. Each SQL array entry has an isolated transaction and result or error. Never ANALYZE or row data.", props: "\"sql\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":64}],\"description\":\"SELECT, WITH RECURSIVE, JSON operators with literal, parameter or ARRAY operands on the right, casts, DISTINCT ON, AT TIME ZONE, FILTER, OVER, LATERAL\"},$PG_PARAMS,\"warn_seqscan\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Name tables with sequential scans\"},$PG_ARGS", required: "\"sql\"" }),
+        tool(Tool { name: "bcloud_pg_query", about: "One reading SQL statement. Sensitive and computed columns come back redacted.", props: "${text("sql", "SELECT, WITH RECURSIVE, EXPLAIN or SHOW. JSON operators with literal, parameter or ARRAY operands on the right, casts, DISTINCT ON, AT TIME ZONE, FILTER, OVER, LATERAL.")},$PG_PARAMS,\"max_rows\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Maximum rows to return\",\"default\":100},$PG_ARGS", required: "\"sql\"" }),
         tool(Tool { name: "bcloud_pg_schema", about: "Tables, columns and types.", props: "${text("table", "only this table")},$PG_ARGS", required: "" }),
         tool(Tool { name: "bcloud_docker_ps", about: "Containers of the local Docker daemon.", props: "\"all\":{\"type\":\"boolean\",\"description\":\"Include stopped containers\",\"default\":false}", required: "" }),
         tool(Tool { name: "bcloud_docker_logs", about: "The end of a container's log, redacted.", props: "${text("container", "name or id")},\"tail\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Number of recent log lines\",\"default\":200}", required: "\"container\"" }),
@@ -59,6 +59,17 @@ priv fn known_args(args: std.json.Value, names: [str]) fails { bcloud.app.Failur
     for i in 0..keys.len() {
         if !bcloud.names.one_of(keys[i], names) { fail wrong("unknown argument${bcloud.app.shown(keys[i])}. Allowed: ${std.text.join([n.clone() for n in names], ", ")}") }
         for j in 0..i { if keys[j] == keys[i] { fail wrong("repeated argument ${keys[i]}") } }
+    }
+}
+
+test "mcp: JSON null defaults to no PG parameters" {
+    let args = std.json.Value.parse(r#"{"sql":"SELECT 1","params":null}"#)?
+    assert pg_args(args)?.params.is_empty()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["bcloud_pg_query", "bcloud_pg_explain"] {
+            let why = try { let _ = call(bcloud.app.Settings {}, name, args)?; "" } catch { e => e.why.clone() }
+            assert why.contains("DATABASE_URL")
+        }
     }
 }
 
@@ -104,7 +115,7 @@ priv fn strings(v: std.json.Value, name: str) -> Vec<str> fails { bcloud.app.Fai
 }
 
 priv fn pg_args(args: std.json.Value) -> bcloud.app.PgCall fails { bcloud.app.Failure } {
-    let params = if args.get_view("params") is .Some(v) { strings(v, "params")? } else { [] }
+    let params = if args.get_view("params") is .Some(v) && !v.is_null() { strings(v, "params")? } else { [] }
     bcloud.app.PgCall { dsn: text_arg(args, "dsn")?, params, url_env: text_arg(args, "url_env")?, env_file: text_arg(args, "env_file")?, key: text_arg(args, "key")?, max_rows: number_arg(args, "max_rows", 100)? }
 }
 

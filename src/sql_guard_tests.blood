@@ -81,13 +81,13 @@ test "sql: against the catalog" {
 
 test "sql: PostgreSQL read forms in both modes" {
     for q in [
-        "SELECT id FROM t WHERE a @> b", "SELECT data#>>'{a}' FROM t", "SELECT count(id) FILTER (WHERE id > 1) FROM t", "SELECT sum(id) OVER () FROM t",
+        "SELECT id FROM t WHERE a @> '{}'::jsonb", "SELECT data#>>'{a}' FROM t", "SELECT count(id) FILTER (WHERE id > 1) FROM t", "SELECT sum(id) OVER () FROM t",
         "WITH c(p) AS (SELECT id FROM users) SELECT p FROM c",
         "SELECT DISTINCT ON (e.id) e.*, e.data::jsonb->'item'->>'name' AS label FROM events e ORDER BY e.id, e.created_at DESC",
         "WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n<4) SELECT n FROM seq",
         "WITH a AS (VALUES (1),(2)), b AS (SELECT column1 AS n FROM a) SELECT n FROM b",
         "SELECT coalesce(nullif(data::json->>'kind', ''), 'other'), data #> '{a,0}', data #>> '{a,name}' FROM t",
-        "SELECT data ? 'k', data ?| ARRAY['a','b'], data ?& '{a,b}'::text[], data @> '{}'::jsonb, '{}'::jsonb <@ data FROM t",
+        "SELECT data ? 'k', data ?| ARRAY['a','b'], data ?& '{a,b}'::text[], data @> '{}'::jsonb, data <@ '{}'::jsonb FROM t",
         "SELECT CASE WHEN x THEN y AT TIME ZONE 'UTC' ELSE now() - INTERVAL '1 day' END FROM t",
         "SELECT count(*) FILTER (WHERE active) OVER (PARTITION BY org ORDER BY id DESC), row_number() OVER (ORDER BY id) FROM users",
         "SELECT u.id, x.n FROM users u LEFT JOIN LATERAL (SELECT count(*) AS n FROM posts p WHERE p.uid=u.id) x ON true",
@@ -123,6 +123,42 @@ test "sql: placeholders ignore quotes and comments, never become literals" {
         assert (try bound_plan(q, [], true, ["x"])) is .Err(_)
     }
     assert (try bound_plan("SELECT data->>$1 FROM t", [], false, ["token"])) is .Err(_)
+}
+
+test "sql: JSON operands reject expressions in query and explain" {
+    for q in [
+        "SELECT id FROM t WHERE data->>('pas' || 'sword') LIKE 'a%'",
+        "SELECT data#>>ARRAY['pas'||'sword'] FROM t",
+        "SELECT data ? ('pas'||'sword') FROM t",
+        "SELECT data->>lower('name') FROM t",
+        "SELECT data->>'pas' || 'sword' FROM t",
+        "SELECT data#>ARRAY['root', upper('name')] FROM t",
+        "SELECT data ?& ARRAY[column_name] FROM t",
+        "SELECT data ?| ARRAY['a', 'b'||'c'] FROM t",
+        "SELECT data->1+2 FROM t", "SELECT data->1.5 FROM t",
+        "SELECT id FROM t WHERE a @> b", "SELECT '{}'::jsonb <@ data FROM t",
+    ] {
+        std.test.assert_eq(q, passes(q), false)
+        assert (try explain(q, [])) is .Err(_)
+    }
+    for summary in [true, false] {
+        assert (try bound_plan("SELECT $1::jsonb->>($2 || $3)", [], summary, ["{}", "pas", "sword"])) is .Err(_)
+        let _ = bound_plan("SELECT $1::jsonb->'items'->0->>$2, data#>>ARRAY['a',$2] FROM t", [], summary, ["{}", "name"])?
+    }
+}
+
+test "sql: JSON containment checks decoded keys separately from values" {
+    for value in [
+        r#"{"password":"min"}"#, r#"{"password":"status"}"#, r#"{"api_key":"max"}"#, r#"{"secret":"count"}"#,
+        r#"{"outer":[{"pass\u0077ord":"min"}]}"#, r#"[{"secret":"count"}]"#,
+    ] {
+        for summary in [true, false] {
+            assert (try bound_plan("SELECT data @> '$value'::jsonb FROM t", [], summary, [])) is .Err(_)
+            assert (try bound_plan("SELECT data <@ $1::jsonb FROM t", [], summary, [value.clone()])) is .Err(_)
+        }
+    }
+    assert (try bound_plan("SELECT data @> $1::jsonb FROM t", ["internal"], true, [r#"{"a":{"internal":"status"}}"#])) is .Err(_)
+    assert passes(r#"SELECT data @> '{"kind":"min","items":[{"name":"status"}]}'::jsonb FROM t"#)
 }
 
 test "sql: hostile sizes" {

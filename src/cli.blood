@@ -24,6 +24,8 @@ const PG_HELP: str = r#"  bcloud pg explain --dsn auto --sql 'SELECT 1' --sql 'S
   For query and explain use --param VALUE once per $1, $2, ... in order (same values for each --sql).
   Read-only SELECT supports WITH [RECURSIVE] (SELECT/VALUES), DISTINCT ON, ::jsonb, ::text[],
   -> ->> #> #>> @> <@ ? ?| ?&, AT TIME ZONE, INTERVAL, CASE, COALESCE, NULLIF, FILTER, OVER and LATERAL.
+  JSON operators require literal text, integers, parameters or ARRAYs of these on the right.
+  Computed keys and sensitive JSON keys are refused before connection.
   All pg commands return a redacted target in JSON. Choose one connection source.
       --dsn DSN                    PostgreSQL URI, keyword DSN, variable name, auto (btest) or env (PG*)
       --dsn 'host=/tmp/pg port=5432 dbname=shop sslmode=disable'

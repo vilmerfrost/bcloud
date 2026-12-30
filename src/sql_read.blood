@@ -1,7 +1,32 @@
 namespace bcloud.sql
 
+/// Check each decoded key on its own. A value such as "count" must never
+/// become part of the name checked by is_sensitive.
+priv fn sensitive_keys(v: std.json.Value, extra: Vec<str>, depth: u64) -> bool {
+    if depth > 64 { return true }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if bcloud.names.is_sensitive(keys[i], extra) || sensitive_keys(values[i], extra, depth + 1) { return true }
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() { if sensitive_keys(items[i], extra, depth + 1) { return true } }
+        }
+        _ => (),
+    }
+    false
+}
+
 priv fn sensitive_path(value: str, extra: Vec<str>) -> bool {
-    for part in value.replace("{", "").replace("}", "").replace("\"", "").split(",") {
+    let raw = value.trim()
+    if raw.starts_with("{") || raw.starts_with("[") {
+        if (try std.json.Value.parse(raw)) is .Ok(v) { return sensitive_keys(v, extra, 0) }
+        // PostgreSQL array paths such as '{a,b}' are not JSON. Refuse
+        // ambiguous escapes and malformed objects instead of guessing keys.
+        if raw.contains("\\") || raw.contains(":") { return true }
+    }
+    for part in raw.replace("{", "").replace("}", "").replace("\"", "").split(",") {
         if bcloud.names.is_sensitive(part.trim(), extra) { return true }
     }
     false

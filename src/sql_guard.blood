@@ -18,7 +18,8 @@ const TYPES: [str; 24] = [
     "int", "integer", "bigint", "smallint", "int2", "int4", "int8", "numeric", "decimal", "real", "float4", "float8", "text", "varchar",
     "date", "time", "timestamp", "timestamptz", "interval", "boolean", "uuid", "bool", "json", "jsonb",
 ]
-const OPERATORS: [str; 27] = ["=", "<>", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "||", "~", "~*", "!~", "!~*", "~~", "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&"]
+const JSON_OPERATORS: [str; 9] = ["->", "->>", "#>", "#>>", "?", "?|", "?&", "@>", "<@"]
+const OPERATORS: [str; 18] = ["=", "<>", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "||", "~", "~*", "!~", "!~*", "~~"]
 const EXTRACT_FIELDS: [str; 14] = [
     "year", "month", "day", "hour", "minute", "second", "epoch", "dow", "isodow", "doy", "week", "quarter", "isoyear", "milliseconds",
 ]
@@ -430,9 +431,43 @@ priv fn P.expr(mut p: P) fails { Refused } {
     p.depth -= 1
 }
 
+/// Never let the general expression parser assemble a key from fragments.
+priv fn P.json_atom(mut p: P) fails { Refused } {
+    if p.kind() == Tok.Text { p.literal(); return }
+    if p.kind() == Tok.Param { p.put(p.text().to_owned()); p.next(); return }
+    if p.kind() == Tok.Number && !p.text().contains(".") { p.number()?; return }
+    fail p.no("JSON keys and paths require literal text, integers or parameters")
+}
+
+priv fn P.json_operand(mut p: P) fails { Refused } {
+    p.json_access = true
+    p.put(p.text().to_owned())
+    p.next()
+    if p.eat("array") {
+        p.need_punct("[")?
+        loop {
+            p.json_atom()?
+            if !p.eat_punct(",") { break }
+        }
+        p.need_punct("]")?
+    } else { p.json_atom()? }
+    // A cast can qualify a literal or path. Only comparisons and another
+    // checked JSON operator may follow it as symbolic operators.
+    while p.eat_punct("::") { p.type_name()? }
+    if p.kind() == Tok.Op && !bcloud.names.one_of(p.text(), JSON_OPERATORS) &&
+        !bcloud.names.one_of(p.text(), ["=", "<>", "!=", "<", ">", "<=", ">=", "~", "~*", "!~", "!~*", "~~"]) {
+        fail p.no("a computed JSON operand")
+    }
+    if p.is_word("at") && p.peek_word(1, "time") { fail p.no("a computed JSON operand") }
+}
+
 /// What stands between two operands. False when the expression ends here.
 priv fn P.operator(mut p: P) -> bool fails { Refused } {
     loop {
+        if p.kind() == Tok.Op && bcloud.names.one_of(p.text(), JSON_OPERATORS) {
+            p.json_operand()?
+            continue
+        }
         if p.is_punct("::") {
             p.put("::")
             p.next()
@@ -466,9 +501,6 @@ priv fn P.operator(mut p: P) -> bool fails { Refused } {
     }
     if p.kind() == Tok.Op {
         if !bcloud.names.one_of(p.text(), OPERATORS) { fail p.no("an operator that is not on the allowlist") }
-        if bcloud.names.one_of(p.text(), ["->", "->>", "#>", "#>>", "?", "?|", "?&", "@>", "<@"]) {
-            p.json_access = true
-        }
         p.put(p.text().to_owned())
         p.next()
         return true

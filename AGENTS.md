@@ -17,6 +17,8 @@ For all pg commands accept a PostgreSQL URI, a keyword DSN, an environment varia
 
 Keep query and explain on one parser. Allow built-in casts and arrays, JSON operators, DISTINCT ON, AT TIME ZONE, INTERVAL, CASE, COALESCE, NULLIF, FILTER, OVER and LATERAL subqueries. Check each WITH or WITH RECURSIVE body as SELECT or VALUES, including every set arm. Reject writes and unknown calls before connecting. Bind each repeated `--param VALUE` in order with the wire protocol. Reject gaps and mismatches with exit 2. Repeat `--sql` for isolated explains, one connection per statement. MCP uses `dsn`, `params` and a string or array for explain's `sql`. Preserve indexed success and error receipts.
 
+For every JSON operator, restrict the right operand to literal text, an integer, a parameter or an ARRAY of these. Reject computed keys and paths before connection. Check decoded object keys separately from their values, including objects inside arrays. Both PostgreSQL MCP tools that bind parameters treat `params: null` as `[]`.
+
 Keep `pg explain` and `bcloud_pg_explain` on the SQL guard, catalog checks and read-only session.
 Use fixed `EXPLAIN (FORMAT JSON)` without ANALYZE. Keep the five plan fields and add a redacted JSON target. With `--warn-seqscan`,
 name only relations in the validated query. Keep filters, expressions and rows out of both outputs.

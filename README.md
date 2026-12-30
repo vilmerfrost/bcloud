@@ -80,6 +80,10 @@ Both query and explain accept `DISTINCT ON`, `WITH [RECURSIVE]` with SELECT or V
 with `OVER (PARTITION BY ... ORDER BY ...)`, `AT TIME ZONE` and `INTERVAL`. Use built-in casts such as
 `::jsonb`, `::json`, `::text[]`, `::int`, `::bigint`, `::uuid`, `::timestamptz`, `::numeric`, `::boolean`
 and `::date`. JSON operators include `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|` and `?&`.
+For all nine operators, put a text literal, integer, positional parameter or `ARRAY` of those values
+on the right. For example, use `data->>'kind'`, `data#>>ARRAY['item',$1]` or `data @> $1::jsonb`.
+A column, function or concatenation on the right returns `sql_refused` before connection.
+The guard checks decoded keys in nested JSON objects and arrays independently of the values.
 Sensitive key names are refused. Computed text remains redacted. Writes, data-changing CTEs,
 unlisted functions and multiple statements in one SQL argument are refused.
 
@@ -196,7 +200,8 @@ The nine tools are `bcloud_env_audit`, `bcloud_env_diff`, `bcloud_pg_explain`, `
 
 Pass `a` and `b` to `bcloud_env_diff`. Differences are a successful comparison.
 Use `dsn`, `url_env` or `env_file` with optional `key` on all three PostgreSQL tools. Query and explain accept
-`params` as an ordered array of strings. Pass one string for `sql` to query. For `bcloud_pg_explain`, pass
+`params` as an ordered array of strings. Omit it or use `null` for no parameters (`[]`).
+Pass one string for `sql` to query. For `bcloud_pg_explain`, pass
 a string or an array of SQL strings and optional `warn_seqscan` (default false).
 
 Pass a container name or ID in `container` for inspect and logs. Inspect returns environment names only.

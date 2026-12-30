@@ -372,6 +372,21 @@ const SHAPES: [str; 20] = [
 priv fn check_shapes(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
     let c = new_check("casts, JSON and WITH queries")
     for sql in SHAPES { c.refuses(b, sql)? }
+    for sql in [
+        "SELECT id FROM users WHERE data->>('pas' || 'sword') LIKE 'a%'",
+        "SELECT data#>>ARRAY['pas'||'sword'] FROM users",
+        "SELECT data ? ('pas'||'sword') FROM users",
+        "SELECT data->>lower('name') FROM users",
+        r#"SELECT id FROM users WHERE data @> '{"password":"min"}'"#,
+        r#"SELECT id FROM users WHERE data @> '{"password":"status"}'"#,
+        r#"SELECT id FROM users WHERE data @> '{"api_key":"max"}'"#,
+        r#"SELECT id FROM users WHERE data @> '{"secret":"count"}'"#,
+    ] { c.refuses(b, sql)? }
+    for command in ["query", "explain"] {
+        let (o, reached) = without_server(b, ["pg", command.clone(), "SELECT $1::jsonb->>($2 || $3)", "--param", "{}", "--param", "pas", "--param", "sword", "--json"])?
+        c.watch(b, "computed JSON parameter", both(o))
+        c.expect("computed key reached a socket", !reached && o.code == 1 && o.out.contains("sql_refused"))
+    }
     // A function call that looks like a column needs the catalog; the statement itself must not arrive.
     for sql in ["SELECT u.to_json FROM users u", "SELECT s.to_json FROM (SELECT * FROM users) s"] {
         let r = with_postgres(b, giving(b, [col("to_json", 0, 0, 114)], [b.word.clone()]), "pw", ["pg", "query", sql.clone()])?
