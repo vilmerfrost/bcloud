@@ -1,4 +1,4 @@
-# CLAUDE.md: `bcloud` v2.6.0
+# CLAUDE.md: `bcloud` v2.7.0
 
 Build with Blood 0.0.28. Check `bcloud --version`, `bcloud bicep --help` and `bcloud bicep audit . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
@@ -7,13 +7,17 @@ A quoted `DATABASE_URL` works with `pg --env-file`. Each JSON key keeps its own 
 
 Bicep mode and placeholder exceptions apply only to whole literals. Test each planted credential in isolation.
 
-Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated flags return 2. An unknown flag or MCP argument is named when it is a plain lowercase word, cut at `=`, so a value is never repeated. With `--json`, usage errors give one hint on stderr and a structured error on stdout.
+Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated single-use flags return 2. An unknown flag or MCP argument is named when it is a plain lowercase word, cut at `=`, so a value is never repeated. With `--json`, usage errors give one hint on stderr and a structured error on stdout.
 
 Global `--root` and `--json` work before or after commands, including `mcp` and `torture-check`.
 Valued options accept `--flag=value`. Only `pg query` takes `--max-rows`.
 
+For all pg commands accept a PostgreSQL URI, a keyword DSN, an environment variable name, `--dsn auto` for btest or `--dsn env` for PGHOST, PGPORT, PGDATABASE and PGUSER. Test `postgresql:///shop?host=/tmp/pg&port=5432` and `host=/tmp/pg dbname=shop`. Connect to the socket in that directory. Check the effective host after parsing. Expose only host, port, database and a reconstructed DSN in JSON target metadata. Keep credentials, options and application names out of receipts.
+
+Keep query and explain on one parser. Allow built-in casts and arrays, JSON operators, DISTINCT ON, AT TIME ZONE, INTERVAL, CASE, COALESCE, NULLIF, FILTER, OVER and LATERAL subqueries. Check each WITH or WITH RECURSIVE body as SELECT or VALUES, including every set arm. Reject writes and unknown calls before connecting. Bind each repeated `--param VALUE` in order with the wire protocol. Reject gaps and mismatches with exit 2. Repeat `--sql` for isolated explains, one connection per statement. MCP uses `dsn`, `params` and a string or array for explain's `sql`. Preserve indexed success and error receipts.
+
 Keep `pg explain` and `bcloud_pg_explain` on the SQL guard, catalog checks and read-only session.
-Use fixed `EXPLAIN (FORMAT JSON)` without ANALYZE. Return only five summary fields. With `--warn-seqscan`,
+Use fixed `EXPLAIN (FORMAT JSON)` without ANALYZE. Keep the five plan fields and add a redacted JSON target. With `--warn-seqscan`,
 name only relations in the validated query. Keep filters, expressions and rows out of both outputs.
 `env diff a b` and `bcloud_env_diff` compare declared names only, including empty declarations.
 Keep both files below the root. Report sorted missing and extra keys in b. CLI differences exit 1.
@@ -28,5 +32,5 @@ Try all resolved addresses after host checks. Keep PostgreSQL frame limits and r
 2. Follow [AGENTS.md](AGENTS.md). User guide: [README.md](README.md).
 3. **0% Python**, functions at 450 lines or less, `provide { std.sys.Host }` in `src/main.blood` and tests only.
 4. **Allowlists only.** Never swap one for a list of forbidden things. No text from outside in an error.
-5. **Gate:** `blood check && blood lint && blood test`, then `./bcloud torture-check --all` (`13/13`, `0` bytes leaked), then
+5. **Gate:** `blood check && blood lint && blood test`, then `./bcloud torture-check --all` (`15/15`, `0` bytes leaked), then
    `bsynth scan --repo . --json`.

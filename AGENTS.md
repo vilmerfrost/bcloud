@@ -1,4 +1,4 @@
-# AGENTS.md: `bcloud` v2.6.0
+# AGENTS.md: `bcloud` v2.7.0
 
 Build with Blood 0.0.28. Check `bcloud --version`, `bcloud bicep --help` and `bcloud bicep audit . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
@@ -8,13 +8,17 @@ A quoted `DATABASE_URL` works with `pg --env-file`. Each JSON key keeps its own 
 In Bicep, match Azure modes and placeholders as whole literals only. Pair each app setting with its own label.
 Keep credential, network and TLS tests separate.
 
-Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated flags return 2. An unknown flag or MCP argument is named when it is a plain lowercase word, cut at `=`, so a value is never repeated. With `--json`, usage errors give one hint on stderr and a structured error on stdout.
+Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated single-use flags return 2. An unknown flag or MCP argument is named when it is a plain lowercase word, cut at `=`, so a value is never repeated. With `--json`, usage errors give one hint on stderr and a structured error on stdout.
 
 Global `--root` and `--json` work before or after commands, including `mcp` and `torture-check`.
 Valued options accept `--flag=value`. Only `pg query` takes `--max-rows`.
 
+For all pg commands accept a PostgreSQL URI, a keyword DSN, an environment variable name, `--dsn auto` for btest or `--dsn env` for PGHOST, PGPORT, PGDATABASE and PGUSER. Test `postgresql:///shop?host=/tmp/pg&port=5432` and `host=/tmp/pg dbname=shop`. Connect to the socket in that directory. Check the effective host after parsing. Expose only host, port, database and a reconstructed DSN in JSON target metadata. Keep credentials, options and application names out of receipts.
+
+Keep query and explain on one parser. Allow built-in casts and arrays, JSON operators, DISTINCT ON, AT TIME ZONE, INTERVAL, CASE, COALESCE, NULLIF, FILTER, OVER and LATERAL subqueries. Check each WITH or WITH RECURSIVE body as SELECT or VALUES, including every set arm. Reject writes and unknown calls before connecting. Bind each repeated `--param VALUE` in order with the wire protocol. Reject gaps and mismatches with exit 2. Repeat `--sql` for isolated explains, one connection per statement. MCP uses `dsn`, `params` and a string or array for explain's `sql`. Preserve indexed success and error receipts.
+
 Keep `pg explain` and `bcloud_pg_explain` on the SQL guard, catalog checks and read-only session.
-Use fixed `EXPLAIN (FORMAT JSON)` without ANALYZE. Return only five summary fields. With `--warn-seqscan`,
+Use fixed `EXPLAIN (FORMAT JSON)` without ANALYZE. Keep the five plan fields and add a redacted JSON target. With `--warn-seqscan`,
 name only relations in the validated query. Keep filters, expressions and rows out of both outputs.
 `env diff a b` and `bcloud_env_diff` compare declared names only, including empty declarations.
 Keep both files below the root. Report sorted missing and extra keys in b. CLI differences exit 1.
@@ -43,13 +47,13 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 | File | Does |
 |---|---|
-| `src/sql_lex.blood`, `src/sql_guard.blood` | tokens, the grammar that may run, the rules for sensitive columns |
+| `src/sql_lex.blood`, `src/sql_guard.blood`, `src/sql_read.blood` | tokens, the grammar that may run, the rules for sensitive columns |
 | `src/names.blood` | which names are secret |
 | `src/pg_dsn.blood`, `src/pg_wire.blood`, `src/pg_client.blood`, `src/pg_explain.blood` | URL and host, frames and login, origins and redaction |
 | `src/env_audit.blood`, `src/env_diff.blood`, `src/docker.blood`, `src/bicep.blood` | the other inspectors |
 | `src/clean.blood`, `src/config.blood` | the last step before output, `bcloud.toml` |
 | `src/app.blood`, `src/cli.blood`, `src/mcp.blood`, `src/main.blood` | commands, command line, MCP, the program |
-| `src/mock.blood`, `src/torture.blood` | servers that send secrets, and the 13 checks |
+| `src/mock.blood`, `src/torture.blood` | servers that send secrets, and the 15 checks |
 
 ## Rules for changes
 
@@ -61,7 +65,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 ## Dependencies
 
-Fetch the Git pins for `bsafe` and `btelemetry` (both 0.2.0) and Blood's `toml` and `yaml` packages with `blood pkg fetch` before working offline.
+Fetch the Git pins for `bsafe` and `btelemetry` (both 0.3.0) and Blood's `toml` and `yaml` packages with `blood pkg fetch` before working offline.
 Keep the manifest and lockfile together. Compile one `bsafe.fence.CompiledFence` per Bicep walk.
 Keep pinned file reads and limit each environment file exception to the explicitly requested path.
 
@@ -69,6 +73,6 @@ Keep pinned file reads and limit each environment file exception to the explicit
 
 ```sh
 blood check && blood lint && blood test
-blood build --release -o ./bcloud && ./bcloud torture-check --all   # 13/13, 0 bytes leaked
+blood build --release -o ./bcloud && ./bcloud torture-check --all   # 15/15, 0 bytes leaked
 bsynth scan --repo . --json
 ```

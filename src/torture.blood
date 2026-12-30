@@ -748,12 +748,84 @@ test "plan and environment wire checks" {
     }
 }
 
+// ---- 14: disposable socket, target receipt and startup options
+
+priv fn check_socket(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("disposable PostgreSQL socket and redacted target")
+    // macOS limits sockaddr_un.sun_path to 104 bytes. The user temp
+    // directory plus the torture root can already consume that much.
+    let tmp = std.r#test.TempDir.new_in("/tmp", "bcloud-pg")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let dir = tmp.path().clone()
+    let path = tmp.join(".s.PGSQL.56321")?
+    let script = giving(b, [col("id", 20001, 1, 23)], ["7"])
+    let uri = "postgresql://app:${b.word}@/migrated?host=$dir&port=56321&options=-c%20search_path%3Ddemo&sslmode=disable&application_name=${b.dense}"
+    let keywords = "user=app password='${b.word}' dbname=migrated host='$dir' port=56321 options='-c search_path=demo' connect_timeout=3"
+    let cases: Vec<Vec<str>> = [["pg","schema","--dsn",uri,"--json"], ["pg","query","--dsn",keywords,"--json","SELECT id FROM users"]]
+    for args in cases {
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { bcloud.mock.postgres_socket(listener, script) }
+            let o = bcloud.app.run(settings(b), args)
+            if (try std.sys.Unix.connect(path)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+            let seen = std.tasks.Task.join_ok(move server)
+            c.watch(b, "socket target", both(o))
+            c.expect("missing socket metadata", o.code == 0 && o.out.contains("\"database\":\"migrated\"") && o.out.contains("\"port\":56321") && o.out.contains("\"dsn\""))
+            c.expect("socket startup", seen.ready && std.text.from_utf8_lossy(seen.login).contains("-c search_path=demo"))
+        }
+        std.sys.Fs.remove(path)?
+    }
+    c
+}
+
+// ---- 15: binds and isolated plans
+
+priv fn check_batch(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("isolated read-only explains and bound parameters")
+    for sql in ["WITH RECURSIVE d AS (DELETE FROM users) SELECT * FROM d", "WITH ok AS (VALUES (1)), d AS (UPDATE users SET id=2) SELECT * FROM ok",
+        "SELECT row_number() OVER (ORDER BY pg_terminate_backend(1))", "SELECT id::jsonb FROM users; DROP TABLE users"] {
+        c.refuses(b, sql)?
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let s = settings(b)
+    s.database_url = "postgres://app:${b.word}@localhost:$port/shop"
+    let raw = r#"[{"Plan":{"Node Type":"Result","Plan Rows":1,"Total Cost":3.75}}]"#
+    let script = giving(b, [col("QUERY PLAN", 0, 0, 114)], [raw])
+    script.canned[0].needle = "EXPLAIN (FORMAT JSON)"
+    scope {
+        let server = fork {
+            let first = bcloud.mock.postgres(listener, script)
+            let second = bcloud.mock.postgres(listener, script)
+            [first, second]
+        }
+        let o = bcloud.app.run(s, ["pg","explain","--json","--param",b.word.clone(),
+            "--sql","SELECT DISTINCT ON (id) id, $1::jsonb->'item'->>'name' FROM users ORDER BY id",
+            "--sql","WITH d AS (DELETE FROM users WHERE name=$1) SELECT * FROM d",
+            "--sql","SELECT now() AT TIME ZONE $1"])
+        release(port, 2)
+        let seen = std.tasks.Task.join_ok(move server)
+        c.watch(b, "batch receipts", both(o))
+        c.expect("wrong receipts", o.code == 1 && o.out.contains("sql_refused") && o.out.split("\"total_cost\":3.75").len() == 3 && o.out.contains("\"index\":3"))
+        for session in seen {
+            c.expect("missing read-only session", session.ready && session.parses == 1 && session.statements.len() >= 4 && session.statements[2].contains("READ ONLY"))
+            c.expect("bind value in SQL", !std.text.join(session.statements, "").contains(b.word) && std.text.from_utf8_lossy(session.bind).contains(b.word))
+        }
+    }
+    let (out, touched) = without_server(b, ["pg", "explain", "--sql", "SELECT $1", "--sql", "SELECT $2", "--param", b.word.clone(), "--json"])?
+    c.watch(b, "parameter error", both(out))
+    c.expect("parameters reached the wire", out.code == 2 && !touched)
+    c
+}
+
 /// Runs all checks in `root`, an empty folder named `root` that the caller made and removes with its parent.
 pub fn run_all(root: str) -> Vec<Check> needs { World } fails { std.os.Errno, std.sys.IoError } {
     let b = Bench { root: root.clone(), word: "q${draw(27, "abcdefghijklmnopqrstuvwxyz")?}", dense: "Q7x${draw(29, "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789")?}" }
     [
         check_old_leaks(b)?, check_canaries(b)?, check_shapes(b)?, check_origins(b)?, check_logins(b)?, check_remote_db(b), check_remote_docker(b), check_arguments(b), check_links(b)?,
-        check_frames(b)?, check_read_only(b)?, check_explain(b)?, check_diff(b)?,
+        check_frames(b)?, check_read_only(b)?, check_explain(b)?, check_diff(b)?, check_socket(b)?, check_batch(b)?,
     ]
 }
 
@@ -775,7 +847,7 @@ pub fn report(checks: Vec<Check>, json: bool) -> (str, bool) {
         items.push("{\"name\":${bcloud.clean.quote(c.name)},\"passed\":$good,\"probes\":${c.probes},\"leaked_bytes\":${c.leaked},\"failed\":${bcloud.clean.quote_all(c.failed)}}")
     }
     lines.push("$passed/${checks.len()} passed, $probes probes, $leaked bytes leaked")
-    let whole = passed == checks.len() && passed == 13
+    let whole = passed == checks.len() && passed == 15
     let text = if json { "{\"passed\":$passed,\"total\":${checks.len()},\"leaked_bytes\":$leaked,\"checks\":[${std.text.join(items, ",")}]}" } else { std.text.join(lines, "\n") }
     (text, whole)
 }

@@ -1,8 +1,8 @@
 namespace bcloud.app
 
-pub const VERSION: str = "2.6.0"
+pub const VERSION: str = "2.7.0"
 
-pub const HELP: str = r#"Use this instead of printing raw settings, psql output or Docker logs (bcloud 2.6.0).
+const INTRO: str = r#"Use this instead of printing raw settings, psql output or Docker logs (bcloud 2.7.0).
   bcloud bicep audit . --json
   bcloud env-audit settings.json --require REGION --json
   bcloud pg query 'SELECT 1' --max-rows 1 --json
@@ -10,14 +10,36 @@ pub const HELP: str = r#"Use this instead of printing raw settings, psql output 
 Use local files first. Database and Docker commands need a configured target.
 Put --root and --json before or after a command. Valued flags accept --flag=value.
 
+"#
+
+const PG_HELP: str = r#"  bcloud pg explain --dsn auto --sql 'SELECT 1' --sql 'SELECT 2' --json
+  bcloud pg query --dsn env 'SELECT $1::int' --param 42
+
   bcloud pg query <sql>            run one SELECT, WITH ... SELECT, EXPLAIN or SHOW
       --max-rows N                 at most N rows (default 100)
   bcloud pg explain <sql>          five-line SELECT or WITH plan, never ANALYZE or row data
+      --sql SQL [--sql SQL ...]    1-64 isolated explains with indexed results, costs and errors
       --warn-seqscan               name tables with sequential scans
   bcloud pg schema [table]         tables, columns and types
+  For query and explain use --param VALUE once per $1, $2, ... in order (same values for each --sql).
+  Read-only SELECT supports WITH [RECURSIVE] (SELECT/VALUES), DISTINCT ON, ::jsonb, ::text[],
+  -> ->> #> #>> @> <@ ? ?| ?&, AT TIME ZONE, INTERVAL, CASE, COALESCE, NULLIF, FILTER, OVER and LATERAL.
+  All pg commands return a redacted target in JSON. Choose one connection source.
+      --dsn DSN                    PostgreSQL URI, keyword DSN, variable name, auto (btest) or env (PG*)
+      --dsn 'host=/tmp/pg port=5432 dbname=shop sslmode=disable'
+      --dsn 'postgresql:///shop?host=/tmp/pg&port=5432'
       --url-env NAME               variable with the connection URL (default DATABASE_URL)
-      --env-file FILE --key KEY    take the connection URL from a file instead
-  bcloud env diff <a> <b>          keys missing from or extra in b (.env, Bicep, Compose), no values
+      --env-file FILE [--key KEY]  take the connection URL from a file instead
+
+  --dsn auto checks TEST_POSTGRES_DSN, TEST_POSTGRES_URL, DATABASE_URL, then PG settings.
+  --dsn env uses PGHOST, PGPORT, PGDATABASE and PGUSER. A socket host is a directory.
+  DSNs accept sslmode=disable, connect_timeout, application_name and limited -c options such as search_path.
+  Keep passwords out of command arguments. Use --url-env NAME for credentials.
+  --json includes target host, port, database and a DSN summary without credentials.
+  Writes, writable CTEs and multiple statements per argument are refused. Parameter gaps or mismatches exit 2.
+"#
+
+const OTHER: str = r#"  bcloud env diff <a> <b>          keys missing from or extra in b (.env, Bicep, Compose), no values
   bcloud env-audit <file>          keys and structure of an .env, YAML or JSON file, never a value
       --require A,B                keys that have to be there
       --example FILE               a file whose keys have to be there
@@ -79,7 +101,7 @@ priv fn read_args(args: Vec<str>, flags: [str], valued: [str]) -> Args fails { F
         let eq = a.find("=") ?? a.len()
         let key = a[0..eq].clone()
         if !bcloud.names.one_of(key, valued) { fail usage("unknown flag${shown(a)}. See bcloud --help") }
-        if out.value(key) != "" { fail usage("repeated flag $key") }
+        if key != "--sql" && key != "--param" && out.value(key) != "" { fail usage("repeated flag $key") }
         if eq < a.len() {
             if eq + 1 == a.len() { fail usage("missing value for $key") }
             out.values.push((key, a[eq + 1..].clone()))
@@ -96,6 +118,7 @@ priv fn Args.value(a: Args, name: str) -> str {
     for v in a.values { if v.0 == name { return v.1.clone() } }
     ""
 }
+priv fn Args.all(a: Args, key: str) -> Vec<str> { [v.1.clone() for v in a.values if v.0 == key] }
 priv fn Args.number(a: Args, name: str, fallback: u64) -> u64 fails { Failure } {
     let v = a.value(name)
     if v == "" { return fallback }
@@ -114,19 +137,23 @@ priv fn container_of(a: Args) -> str fails { Failure } {
     named
 }
 
-const PG_SCHEMA_FLAGS: [str; 3] = ["--url-env", "--env-file", "--key"]
-const PG_FLAGS: [str; 4] = ["--url-env", "--env-file", "--key", "--max-rows"]
+const PG_SCHEMA_FLAGS: [str; 4] = ["--url-env", "--env-file", "--key", "--dsn"]
+const PG_EXPLAIN_FLAGS: [str; 6] = ["--url-env", "--env-file", "--key", "--dsn", "--param", "--sql"]
+const PG_FLAGS: [str; 6] = ["--url-env", "--env-file", "--key", "--dsn", "--param", "--max-rows"]
 
 priv fn pg_call(a: Args) -> PgCall fails { Failure } {
-    PgCall { url_env: a.value("--url-env"), env_file: a.value("--env-file"), key: a.value("--key"), max_rows: a.number("--max-rows", 100)? }
+    PgCall { dsn: a.value("--dsn"), params: a.all("--param"), url_env: a.value("--url-env"), env_file: a.value("--env-file"), key: a.value("--key"), max_rows: a.number("--max-rows", 100)? }
 }
 
 priv fn dispatch(s: Settings, command: str, rest: Vec<str>) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
     match command {
         "pg query" => { let a = read_args(rest, [], PG_FLAGS)?; pg_query(s, a.one("statement")?, pg_call(a)?)? }
         "pg explain" => {
-            let a = read_args(rest, ["--warn-seqscan"], PG_SCHEMA_FLAGS)?
-            pg_explain(s, a.one("statement")?, pg_call(a)?, a.flags.contains("--warn-seqscan"))?
+            let a = read_args(rest, ["--warn-seqscan"], PG_EXPLAIN_FLAGS)?
+            let warn = a.flags.contains("--warn-seqscan")
+            let statements = a.all("--sql")
+            if statements.is_empty() { pg_explain(s, a.one("statement")?, pg_call(a)?, warn)? }
+            else { a.none()?; pg_batch(s, statements, pg_call(a)?, warn)? }
         }
         "pg schema" => {
             let a = read_args(rest, [], PG_SCHEMA_FLAGS)?
@@ -166,11 +193,25 @@ pub fn wants_help(args: Vec<str>) -> bool {
     group || bcloud.names.one_of(args[0], ["mcp","torture-check","env-audit"])
 }
 
+priv fn help_text() -> str { "$INTRO$PG_HELP$OTHER" }
+
+priv fn command_help(args: Vec<str>) -> str {
+    if args[0] != "pg" { return help_text() }
+    let example = if args.len() == 2 { "bcloud pg schema --dsn auto --json" } else {
+        match args[1] {
+            "query" => "bcloud pg query 'SELECT $1::int' --param 42 --json",
+            "explain" => "bcloud pg explain 'SELECT 1' --warn-seqscan --json",
+            _ => "bcloud pg schema widgets --dsn auto --json",
+        }
+    }
+    "Use this instead of raw psql output.\n  $example\n\n$PG_HELP\nUse --root DIR for configuration. Exit 0 on success, 1 on refusal or failure, 2 on usage errors.\n"
+}
+
 const HINT: str = "see bcloud --help\n"
 
 pub fn bad_options(message: str, json: bool) -> Outcome {
     let out = if json { "${error_json(usage(message))}\n" } else { "" }
-    Outcome { code: 2, out, err: if json { HINT.clone() } else { "bcloud: $message\n$HELP" } }
+    Outcome { code: 2, out, err: if json { HINT.clone() } else { "bcloud: $message\n${help_text()}" } }
 }
 
 test "all help paths and duplicate flags are handled before access" {
@@ -223,7 +264,7 @@ pub fn run(base: Settings, args: Vec<str>) -> Outcome needs { std.sys.Dns, std.s
 pub fn run_parsed(base: Settings, move g: Global) -> Outcome needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } {
     let Global { root, json, rest } = move g
     if rest.is_empty() { return bad_options("missing command", json) }
-    if wants_help(rest) { return Outcome { code: 0, out: HELP.clone(), err: "" } }
+    if wants_help(rest) { return Outcome { code: 0, out: command_help(rest), err: "" } }
     if rest.len() == 1 && rest[0] == "--version" { return Outcome { code: 0, out: "bcloud $VERSION\n", err: "" } }
     if base.off { return Outcome { code: 0, out: if json { "{\"ok\":true,\"disabled\":true}\n" } else { "bcloud is off (BCLOUD_OFF=1); nothing was read\n" }, err: "" } }
     let command = rest.remove(0) ?? ""
@@ -233,13 +274,31 @@ pub fn run_parsed(base: Settings, move g: Global) -> Outcome needs { std.sys.Dns
         Outcome { code: if r.bad { 1 } else { 0 }, out: "${if json { bcloud.clean.json(r.json, WITHHELD) } else { bcloud.clean.text(r.text) }}\n", err: "" }
     } catch { e => {
         let code: u8 = if e.code == "usage" { 2 } else { 1 }
-        let hint = if code == 2 && json { HINT.clone() } else if code == 2 { HELP.clone() } else { "" }
+        let hint = if code == 2 && json { HINT.clone() } else if code == 2 { help_text() } else { "" }
         if json { Outcome { code, out: "${bcloud.clean.json(error_json(e), WITHHELD)}\n", err: hint } }
         else {
             let message = bcloud.clean.text("bcloud: ${e.code}: ${e.why}\n")
             Outcome { code, out: "", err: "$message$hint" }
         }
     } }
+}
+
+test "pg CLI: parameter mistakes and conflicting sources exit 2 before access" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cases: Vec<Vec<str>> = [
+            ["query", "SELECT $1"], ["query", "SELECT $1", "--param"], ["query", "SELECT 1", "--param", "private"],
+            ["explain", "SELECT $2", "--param", "private"], ["query", "SELECT $0", "--param", "private"],
+            ["query", "SELECT $1x", "--param", "private"], ["query", "SELECT $1", "--param", "a", "--param", "private"],
+            ["explain", "--sql", "SELECT $1", "--sql", "SELECT $2", "--param", "private"],
+            ["explain", "--sql", "SELECT 1", "SELECT 2"], ["schema", "--dsn", "auto", "--url-env", "private"],
+        ]
+        for argv in cases {
+            let args: Vec<str> = ["--json", "pg"]
+            for arg in argv { args.push(arg.clone()) }
+            let r = run(Settings {}, args)
+            assert r.code == 2 && !r.out.contains("private") && r.err == HINT
+        }
+    }
 }
 
 test "cli: globals, equals values, valid help and short JSON errors" {

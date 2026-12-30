@@ -1,4 +1,4 @@
-# bcloud v2.6.0
+# bcloud v2.7.0
 
 ## Quick start for agents
 
@@ -9,7 +9,7 @@ Pass `--root DIR` to limit file access. Exit 0 means success, 1 means findings, 
 The environment auditor unwraps single-line YAML quotes. Empty quotes, `null # note` and comment-only values fail `--require`. Quoted hashes and URL fragments stay intact.
 A quoted `DATABASE_URL` works with `pg --env-file`. Each JSON key keeps its own value, including duplicate keys.
 
-Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated flags return 2. An unknown flag or MCP argument is named when it is a plain lowercase word, cut at `=`, so a value is never repeated. With `--json`, usage errors give one hint on stderr and a structured error on stdout.
+Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated single-use flags return 2. An unknown flag or MCP argument is named when it is a plain lowercase word, cut at `=`, so a value is never repeated. With `--json`, usage errors give one hint on stderr and a structured error on stdout.
 
 Global `--root` and `--json` work before or after commands, including `mcp` and `torture-check`.
 Valued options accept `--flag=value`. Only `pg query` takes `--max-rows`.
@@ -47,7 +47,50 @@ id | comment | password_hash
 `--json` gives JSON, `--root DIR` sets the folder that no file may lead out of. Exit status: `0` fine, `1` refused, failed
 or found something, `2` wrong usage. `BCLOUD_OFF=1` returns disabled inspection results. MCP tool calls report disabled. Help, version and torture checks remain available.
 
-The connection URL is not accepted on the command line, where other users of the machine can read it.
+### Connect to PostgreSQL
+
+Use `DATABASE_URL` by default, `--url-env NAME`, or `--env-file FILE [--key NAME]`. You can also give
+`--dsn` a variable name, PostgreSQL URI or keyword DSN. Prefer a variable for credentials.
+Other users may see command arguments. Use only one connection source.
+
+```sh
+bcloud pg schema --dsn auto --json
+bcloud pg schema --dsn TEST_POSTGRES_DSN --json
+bcloud pg query 'SELECT 1' --dsn 'host=/tmp/pg port=5432 dbname=shop user=reader sslmode=disable'
+bcloud pg explain 'SELECT 1' --dsn 'postgresql:///shop?host=/tmp/pg&port=5432&options=-c%20search_path%3Dpublic'
+```
+
+Inside a `btest --postgres auto` run, `--dsn auto` tries `TEST_POSTGRES_DSN`, `TEST_POSTGRES_URL`,
+then `DATABASE_URL`. With none set it uses the same defaults as `--dsn env`. Missing fields use
+`PGHOST`, `PGPORT`, `PGDATABASE` and `PGUSER`, then localhost, 5432, the selected user for the database
+and postgres for the user. An absolute host path selects the directory containing `.s.PGSQL.<port>`.
+Other hosts must pass the normal host check. Repeated fields and unknown options fail.
+
+Use `application_name`, `connect_timeout` (TCP seconds, capped at 30) and `sslmode=disable`.
+The client also accepts `allow` and `prefer` in plain text. It cannot provide TLS. Startup `options`
+accepts simple `-c name=value` settings for search_path, timezone, datestyle, application_name and
+statement, lock and idle-in-transaction timeouts. The read-only session sets its own timeouts.
+JSON successes include `target.host`, `target.port`, `target.database` and `target.dsn`. The summary
+uses these coordinates only. Credentials and startup options stay out of it.
+
+### Write a read-only query
+
+Both query and explain accept `DISTINCT ON`, `WITH [RECURSIVE]` with SELECT or VALUES bodies,
+`LATERAL` subqueries, `CASE WHEN`, `COALESCE`, `NULLIF`, `FILTER (WHERE ...)`, window functions
+with `OVER (PARTITION BY ... ORDER BY ...)`, `AT TIME ZONE` and `INTERVAL`. Use built-in casts such as
+`::jsonb`, `::json`, `::text[]`, `::int`, `::bigint`, `::uuid`, `::timestamptz`, `::numeric`, `::boolean`
+and `::date`. JSON operators include `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|` and `?&`.
+Sensitive key names are refused. Computed text remains redacted. Writes, data-changing CTEs,
+unlisted functions and multiple statements in one SQL argument are refused.
+
+```sh
+bcloud pg query 'SELECT $1::int + $2::int AS total' --param 5 --param 9 --json
+bcloud pg explain "SELECT DISTINCT ON (id) data::jsonb->>'kind' FROM events ORDER BY id"
+```
+
+Repeat `--param VALUE` in order from `$1`. PostgreSQL receives text values in a separate Bind message.
+Reuse an index in SQL as needed. Use `--param=-1` for a negative value. Missing, unused, malformed or
+skipped indexes exit 2 before connection. The limit is 256 values and 1 MiB total.
 
 ### Check a PostgreSQL plan
 
@@ -56,7 +99,16 @@ bcloud pg explain 'SELECT id FROM widgets' --warn-seqscan
 bcloud pg explain 'SELECT id FROM widgets' --warn-seqscan --json
 ```
 
-Pass a single `SELECT` or `WITH ... SELECT`, optionally prefixed with `EXPLAIN`. The usual connection options and
+For a batch, give each statement its own `--sql` flag. Supply 1 to 64 statements and use the same
+parameter list for each. Each accepted statement opens a separate read-only transaction and connection.
+JSON `results` contains a one-based `index` and a `result` with estimates or an error. A failed
+plan does not stop later entries. The batch exits 1 if any plan failed.
+
+```sh
+bcloud pg explain --sql 'SELECT 1' --sql 'SELECT count(*) FROM widgets' --json
+```
+
+For a single plan pass a single `SELECT` or `WITH ... SELECT`, optionally prefixed with `EXPLAIN`. The usual connection options and
 SQL checks apply. The server receives `EXPLAIN (FORMAT JSON)` in a read-only transaction. The command refuses
 `ANALYZE` and writes. It discards filters, expressions and raw plan text.
 
@@ -143,7 +195,9 @@ The nine tools are `bcloud_env_audit`, `bcloud_env_diff`, `bcloud_pg_explain`, `
 `bcloud_docker_inspect` and `bcloud_bicep_audit`. One message has 1 MiB at most.
 
 Pass `a` and `b` to `bcloud_env_diff`. Differences are a successful comparison.
-Pass `sql` and optional `warn_seqscan` (default false) to `bcloud_pg_explain` with the usual `url_env`, `env_file` or `key` options.
+Use `dsn`, `url_env` or `env_file` with optional `key` on all three PostgreSQL tools. Query and explain accept
+`params` as an ordered array of strings. Pass one string for `sql` to query. For `bcloud_pg_explain`, pass
+a string or an array of SQL strings and optional `warn_seqscan` (default false).
 
 Pass a container name or ID in `container` for inspect and logs. Inspect returns environment names only.
 Optional arguments accept `null` for their defaults. `max_rows` defaults to 100 and `tail` to 200.
@@ -171,7 +225,7 @@ Tool errors name invalid parameters. A withheld result sets `isError` to true.
 
 ## Local telemetry
 
-The CLI uses [btelemetry 0.2.0](https://github.com/vilmerfrost/btelemetry/tree/ad4e056526c23d89d77528fbc64b3ecd3861dc85).
+The CLI uses [btelemetry 0.3.0](https://github.com/vilmerfrost/btelemetry/tree/7413c5be3e5b10a1e6b2d0ff9198384b9e3df95c).
 Source builds need a C11 compiler for its peak RSS shim. The dependency has
 `.Clock`, `.Env`, `.Fs` and FFI access. Each CLI command logs a timestamp,
 the tool and a known command name, the project basename, elapsed time, peak RSS,
@@ -194,8 +248,8 @@ blood build --release -o ./bcloud && ./bcloud torture-check --all
 bsynth scan --repo . --json
 ```
 
-Run `blood pkg fetch` before an offline build. The lockfile pins [bsafe 0.2.0](https://github.com/vilmerfrost/bsafe/tree/839f35092bdcdc82355c5e0a6dfef49075e0d879)
-and btelemetry 0.2.0 by Git revision. Blood supplies the TOML and YAML parsers.
+Run `blood pkg fetch` before an offline build. The lockfile pins [bsafe 0.3.0](https://github.com/vilmerfrost/bsafe/tree/c8af70e396b0876317fa2bc334c0d1095e1dc877)
+and btelemetry 0.3.0 by Git revision. Blood supplies the TOML and YAML parsers.
 
 MIT license.
 

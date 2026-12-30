@@ -1,0 +1,26 @@
+namespace bcloud.sql
+
+priv fn sensitive_path(value: str, extra: Vec<str>) -> bool {
+    for part in value.replace("{", "").replace("}", "").replace("\"", "").split(",") {
+        if bcloud.names.is_sensitive(part.trim(), extra) { return true }
+    }
+    false
+}
+
+/// Check number, continuity and total size before reading any connection settings.
+priv fn check_params(tokens: Vec<Token>, params: Vec<str>) fails { Refused } {
+    if params.len() > 256 { fail Refused { why: "at most 256 --param values", parameter: true } }
+    let used: Vec<bool> = Vec.filled(params.len(), false)
+    for t in tokens {
+        if t.kind != Tok.Param { continue }
+        let n = std.num.parse_u64(t.text[1..].clone()) ?? 0
+        if n == 0 || n > params.len() { fail Refused { why: "missing --param or invalid parameter index", at: t.at, parameter: true } }
+        used[n - 1] = true
+    }
+    let size = 0u64
+    for i in 0..params.len() {
+        if !used[i] { fail Refused { why: "unused --param or gap in parameter indexes", parameter: true } }
+        size += params[i].len()
+        if size > 1_048_576 || params[i].contains("\0") { fail Refused { why: "--param values exceed 1 MiB or contain NUL", parameter: true } }
+    }
+}

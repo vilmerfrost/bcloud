@@ -6,7 +6,8 @@ namespace bcloud.mcp
 pub const MAX_LINE: u64 = 1_048_576
 const VERSIONS: [str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
-const PG_ARGS: str = r#""url_env":{"type":"string","description":"environment variable holding the connection URL","default":"DATABASE_URL"},"env_file":{"type":"string","description":"file with the connection URL"},"key":{"type":"string","description":"key in env_file (defaults to DATABASE_URL)"}"#
+const PG_PARAMS: str = r#""params":{"type":"array","items":{"type":"string"},"maxItems":256,"description":"Text binds for $1, $2, ... in order. Shared across a batch."}"#
+const PG_ARGS: str = r#""dsn":{"type":"string","description":"PostgreSQL URI or keyword DSN (host=/tmp/pg), variable name, auto for btest or env for PGHOST/PGPORT/PGDATABASE/PGUSER. Target metadata omits credentials."},"url_env":{"type":"string","description":"environment variable holding the connection URL","default":"DATABASE_URL"},"env_file":{"type":"string","description":"file with the connection URL"},"key":{"type":"string","description":"key in env_file (defaults to DATABASE_URL)"}"#
 
 priv struct Tool { name: str, about: str, props: str, required: str }
 
@@ -20,8 +21,8 @@ priv fn tools() -> str {
     std.text.join([
         tool(Tool { name: "bcloud_env_audit", about: "Keys and structure of an .env, YAML or JSON file. Never a value.", props: "${text("file", "path below the root")},\"require\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Keys that must be present and nonempty\",\"default\":[]},${text("example", "file whose keys have to be there")}", required: "\"file\"" }),
         tool(Tool { name: "bcloud_env_diff", about: "Compare names in dotenv, Bicep or Compose files. Missing and extra keys in b, never values.", props: "${text("a", "reference file below the root")},${text("b", "file to compare below the root")}", required: "\"a\",\"b\"" }),
-        tool(Tool { name: "bcloud_pg_explain", about: "Estimate a read-only SELECT plan. Never ANALYZE or row data.", props: "${text("sql", "SELECT or WITH ... SELECT")},\"warn_seqscan\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Name tables with sequential scans\"},$PG_ARGS", required: "\"sql\"" }),
-        tool(Tool { name: "bcloud_pg_query", about: "One reading SQL statement. Sensitive and computed columns come back redacted.", props: "${text("sql", "SELECT, WITH ... SELECT, EXPLAIN or SHOW")},\"max_rows\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Maximum rows to return\",\"default\":100},$PG_ARGS", required: "\"sql\"" }),
+        tool(Tool { name: "bcloud_pg_explain", about: "Read-only plans with costs. Each SQL array entry has an isolated transaction and result or error. Never ANALYZE or row data.", props: "\"sql\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":64}],\"description\":\"SELECT, WITH RECURSIVE, JSON operators and casts, DISTINCT ON, AT TIME ZONE, FILTER, OVER, LATERAL\"},$PG_PARAMS,\"warn_seqscan\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Name tables with sequential scans\"},$PG_ARGS", required: "\"sql\"" }),
+        tool(Tool { name: "bcloud_pg_query", about: "One reading SQL statement. Sensitive and computed columns come back redacted.", props: "${text("sql", "SELECT, WITH RECURSIVE, EXPLAIN or SHOW. JSON operators, casts, DISTINCT ON, AT TIME ZONE, FILTER, OVER, LATERAL.")},$PG_PARAMS,\"max_rows\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Maximum rows to return\",\"default\":100},$PG_ARGS", required: "\"sql\"" }),
         tool(Tool { name: "bcloud_pg_schema", about: "Tables, columns and types.", props: "${text("table", "only this table")},$PG_ARGS", required: "" }),
         tool(Tool { name: "bcloud_docker_ps", about: "Containers of the local Docker daemon.", props: "\"all\":{\"type\":\"boolean\",\"description\":\"Include stopped containers\",\"default\":false}", required: "" }),
         tool(Tool { name: "bcloud_docker_logs", about: "The end of a container's log, redacted.", props: "${text("container", "name or id")},\"tail\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Number of recent log lines\",\"default\":200}", required: "\"container\"" }),
@@ -61,6 +62,18 @@ priv fn known_args(args: std.json.Value, names: [str]) fails { bcloud.app.Failur
     }
 }
 
+test "mcp: PG schemas and batch validation" {
+    let doc = tools()
+    for part in ["dsn", "params", "oneOf", "maxItems", "WITH RECURSIVE", "PGHOST"] { assert doc.contains(part) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for raw in [r#"{"sql":[]}"#, r#"{"sql":["SELECT 1",false]}"#, r#"{"sql":"SELECT $1","params":[1]}"#] {
+            let args = std.json.Value.parse(raw)?
+            let code = try { let _ = call(bcloud.app.Settings {}, "bcloud_pg_explain", args)?; "" } catch { e => e.code.clone() }
+            assert code == "usage"
+        }
+    }
+}
+
 test "mcp: tool schema defaults, named errors and withheld output" {
     let schema = tools()
     assert std.json.Value.parse("[$schema]")?.len() == 9
@@ -80,6 +93,21 @@ test "mcp: tool schema defaults, named errors and withheld output" {
     assert info.code == 0 && !ok.contains("maskedword") && std.json.Value.parse(ok)?.is_object()
 }
 
+priv fn strings(v: std.json.Value, name: str) -> Vec<str> fails { bcloud.app.Failure } {
+    if !v.is_array() { fail wrong("$name must be an array of strings") }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let item = v.at_view(i) ?? fail wrong("missing array item")
+        out.push(item.as_str() ?? fail wrong("$name must contain strings"))
+    }
+    out
+}
+
+priv fn pg_args(args: std.json.Value) -> bcloud.app.PgCall fails { bcloud.app.Failure } {
+    let params = if args.get_view("params") is .Some(v) { strings(v, "params")? } else { [] }
+    bcloud.app.PgCall { dsn: text_arg(args, "dsn")?, params, url_env: text_arg(args, "url_env")?, env_file: text_arg(args, "env_file")?, key: text_arg(args, "key")?, max_rows: number_arg(args, "max_rows", 100)? }
+}
+
 priv fn call(s: bcloud.app.Settings, name: str, args: std.json.Value) -> bcloud.app.Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { bcloud.app.Failure } {
     match name {
         "bcloud_env_audit" => {
@@ -96,19 +124,20 @@ priv fn call(s: bcloud.app.Settings, name: str, args: std.json.Value) -> bcloud.
             bcloud.app.env_diff(s, required_text(args, "a")?, required_text(args, "b")?)?
         }
         "bcloud_pg_explain" => {
-            known_args(args, ["sql", "warn_seqscan", "url_env", "env_file", "key"])?
-            let c = bcloud.app.PgCall { url_env: text_arg(args, "url_env")?, env_file: text_arg(args, "env_file")?, key: text_arg(args, "key")? }
+            known_args(args, ["sql", "warn_seqscan", "params", "dsn", "url_env", "env_file", "key"])?
+            let c = pg_args(args)?
             let warn = if args.get_view("warn_seqscan") is .Some(v) && !v.is_null() { v.as_bool() ?? fail wrong("warn_seqscan must be a boolean") } else { false }
-            bcloud.app.pg_explain(s, required_text(args, "sql")?, c, warn)?
+            if args.get_view("sql") is .Some(v) && v.is_array() { bcloud.app.pg_batch(s, strings(v, "sql")?, c, warn)? }
+            else { bcloud.app.pg_explain(s, required_text(args, "sql")?, c, warn)? }
         }
         "bcloud_pg_query" => {
-            known_args(args, ["sql", "max_rows", "url_env", "env_file", "key"])?
-            let c = bcloud.app.PgCall { url_env: text_arg(args, "url_env")?, env_file: text_arg(args, "env_file")?, key: text_arg(args, "key")?, max_rows: number_arg(args, "max_rows", 100)? }
+            known_args(args, ["sql", "max_rows", "params", "dsn", "url_env", "env_file", "key"])?
+            let c = pg_args(args)?
             bcloud.app.pg_query(s, required_text(args, "sql")?, c)?
         }
         "bcloud_pg_schema" => {
-            known_args(args, ["table", "url_env", "env_file", "key"])?
-            let c = bcloud.app.PgCall { url_env: text_arg(args, "url_env")?, env_file: text_arg(args, "env_file")?, key: text_arg(args, "key")? }
+            known_args(args, ["table", "dsn", "url_env", "env_file", "key"])?
+            let c = pg_args(args)?
             bcloud.app.pg_schema(s, text_arg(args, "table")?, c)?
         }
         "bcloud_docker_ps" => {
@@ -177,7 +206,10 @@ priv fn handle_tracked(s: bcloud.app.Settings, line: str, mut info: CallInfo) ->
             }
             // Off is no error: an agent goes on without the answer. It is never an answer without protection.
             let (doc, bad) = if s.off { ("{\"ok\":true,\"disabled\":true}", false) } else {
-                try { (call(s, name, args)?.json, false) } catch { e => (bcloud.app.error_json(e), true) }
+                try {
+                    let result = call(s, name, args)?
+                    (result.json.clone(), name == "bcloud_pg_explain" && result.bad)
+                } catch { e => (bcloud.app.error_json(e), true) }
             }
             return .Some(tool_reply(id, doc, bad, mut info))
         }

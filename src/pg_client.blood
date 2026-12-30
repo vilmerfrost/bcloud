@@ -345,7 +345,7 @@ priv fn open(fd: std.os.Fd, mut s: Session, dsn: Dsn) needs { std.sys.Net, std.s
     let _ = ask(fd, mut s, BEGIN)?
 }
 
-priv fn run_plan(fd: std.os.Fd, mut s: Session, plan: bcloud.sql.Plan, max_rows: u64) -> Answer needs { std.sys.Net } fails { PgError } {
+priv fn run_plan(fd: std.os.Fd, mut s: Session, plan: bcloud.sql.Plan, params: Vec<str>, max_rows: u64) -> Answer needs { std.sys.Net } fails { PgError } {
     check_tables(fd, mut s, plan)?
     // From here on the tables are locked against changes of their columns until the end of the transaction.
     let list = describe(fd, mut s, plan.sql)?
@@ -357,12 +357,21 @@ priv fn run_plan(fd: std.os.Fd, mut s: Session, plan: bcloud.sql.Plan, max_rows:
         if again.len() != list.len() { fail broken("the answer changed its columns") }
         for i in 0..list.len() { if again[i].table != list[i].table || again[i].attnum != list[i].attnum || again[i].kind != list[i].kind { fail broken("the answer changed its columns") } }
     }
-    let reply = execute(fd, mut s, max_rows)?
+    let reply = execute(fd, mut s, params, max_rows)?
     present(plan, s.extra, move columns, list, move reply)?
 }
 
-priv fn execute(fd: std.os.Fd, mut s: Session, max_rows: u64) -> Reply needs { std.sys.Net } fails { PgError } {
-    send(fd, 'B', b"\0\0\0\0\0\0\0\0")?
+priv fn execute(fd: std.os.Fd, mut s: Session, params: Vec<str>, max_rows: u64) -> Reply needs { std.sys.Net } fails { PgError } {
+    // Unnamed portal and statement. Zero format codes mean text for all parameters.
+    let bind = std.bytes.Bytes.new()
+    bind.push_u32_be(0)
+    bind.push_u16_be(params.len().to_u16())
+    for value in params {
+        bind.push_u32_be(value.len().to_u32())
+        bind.push_str(value)
+    }
+    bind.push_u16_be(0)
+    send(fd, 'B', bind.view_of())?
     let run = std.bytes.Bytes.new()
     run.push_byte(0)
     run.push_u32_be(max_rows.to_u32())
@@ -391,32 +400,35 @@ pub fn dial_tcp(targets: Vec<std.sys.SocketAddr>, seconds: i64) -> Option<std.os
     .None
 }
 
-priv fn connect(dsn: Dsn) -> std.os.Fd needs { std.sys.Dns, std.sys.Net } fails { PgError } {
+priv fn connect(dsn: Dsn) -> std.os.Fd needs { std.sys.Dns, std.sys.Unix, std.sys.Net } fails { PgError } {
+    if dsn.host.starts_with("/") {
+        let path = std.path.join(dsn.host, ".s.PGSQL.${dsn.port}")
+        return std.sys.Unix.connect(path) catch { _ => fail PgError { code: "connection", why: "no database answers on that socket" } }
+    }
     let targets = addresses(dsn.host, dsn.port)
     if targets.len() == 0 { fail PgError { code: "connection", why: "the database host has no address" } }
-    let .Some(fd) = dial_tcp(targets, 10) else { fail PgError { code: "connection", why: "no database answers there" } }
+    let .Some(fd) = dial_tcp(targets, dsn.seconds) else { fail PgError { code: "connection", why: "no database answers there" } }
     move fd
 }
 
 priv fn session(cfg: bcloud.config.Config) -> Session { Session { inbox: new_inbox(), relations: [], extra: cfg.sensitive_columns.clone() } }
 
-priv fn query_now(dsn: Dsn, cfg: bcloud.config.Config, plan: bcloud.sql.Plan, max_rows: u64) -> Answer needs { std.sys.Dns, std.sys.Net, std.sys.Random } fails { PgError } {
+priv fn query_now(dsn: Dsn, cfg: bcloud.config.Config, plan: bcloud.sql.Plan, params: Vec<str>, max_rows: u64) -> Answer needs { std.sys.Dns, std.sys.Unix, std.sys.Net, std.sys.Random } fails { PgError } {
     let fd = connect(dsn)?
     defer std.sys.Net.close_quiet(move fd)
     let s = session(cfg)
     open(fd, mut s, dsn)?
-    let out = run_plan(fd, mut s, plan, max_rows)?
+    let out = run_plan(fd, mut s, plan, params, max_rows)?
     send(fd, 'X', b"")?
     out
 }
 
-/// Runs one reading statement against the database behind `url`.
-pub fn query(url: str, cfg: bcloud.config.Config, sql: str, max_rows: u64) -> Answer needs { std.sys.Dns, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { PgError } {
-    let plan = bcloud.sql.plan(sql, cfg.sensitive_columns) catch { e => fail PgError { code: "sql_refused", why: e.message() } }
-    let dsn = parse_dsn(url)?
+/// Runs one reading statement against a checked target.
+pub fn query(dsn: Dsn, cfg: bcloud.config.Config, sql: str, params: Vec<str>, max_rows: u64) -> Answer needs { std.sys.Dns, std.sys.Unix, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { PgError } {
+    let plan = bcloud.sql.bound_plan(sql, cfg.sensitive_columns, false, params) catch { e => fail PgError { code: "sql_refused", why: e.message() } }
     check_host(dsn, cfg.allowed_db_hosts)?
     let rows = std.num.clamp(max_rows, 1, cfg.max_rows)
-    try { with_timeout(std.time.seconds(LIMIT_SECONDS)) { query_now(dsn, cfg, plan, rows)? } } catch {
+    try { with_timeout(std.time.seconds(LIMIT_SECONDS)) { query_now(dsn, cfg, plan, params, rows)? } } catch {
         std.tasks.Timeout { .. } => fail PgError { code: "timeout", why: "the database did not answer in time" },
         _ => ?,
     }
@@ -426,7 +438,7 @@ pub struct SchemaColumn { pub table: str, pub kind: str, pub name: str, pub data
 
 const SCHEMA: str = "SELECT n.nspname, c.relname, c.relkind, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'"
 
-priv fn schema_now(dsn: Dsn, cfg: bcloud.config.Config, table: str) -> Vec<SchemaColumn> needs { std.sys.Dns, std.sys.Net, std.sys.Random } fails { PgError } {
+priv fn schema_now(dsn: Dsn, cfg: bcloud.config.Config, table: str) -> Vec<SchemaColumn> needs { std.sys.Dns, std.sys.Unix, std.sys.Net, std.sys.Random } fails { PgError } {
     let fd = connect(dsn)?
     defer std.sys.Net.close_quiet(move fd)
     let s = session(cfg)
@@ -446,10 +458,9 @@ priv fn schema_now(dsn: Dsn, cfg: bcloud.config.Config, table: str) -> Vec<Schem
 }
 
 /// Names and types of tables and columns. Defaults and comments stay out, because people write values into them.
-pub fn schema(url: str, cfg: bcloud.config.Config, table: str) -> Vec<SchemaColumn> needs { std.sys.Dns, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { PgError } {
+pub fn schema(dsn: Dsn, cfg: bcloud.config.Config, table: str) -> Vec<SchemaColumn> needs { std.sys.Dns, std.sys.Unix, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { PgError } {
     if table.len() > 63 { fail PgError { code: "bad_argument", why: "the table name is too long" } }
     for i in 0..table.len() { if !std.text.is_ascii_alnum(table.byte(i)) && table.byte(i) != '_' { fail PgError { code: "bad_argument", why: "the table name has a character other than letters, digits and _" } } }
-    let dsn = parse_dsn(url)?
     check_host(dsn, cfg.allowed_db_hosts)?
     try { with_timeout(std.time.seconds(LIMIT_SECONDS)) { schema_now(dsn, cfg, table)? } } catch {
         std.tasks.Timeout { .. } => fail PgError { code: "timeout", why: "the database did not answer in time" },

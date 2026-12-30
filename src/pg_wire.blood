@@ -148,7 +148,7 @@ priv fn login_step(fd: std.os.Fd, dsn: Dsn, state: Login, body: [u8]) -> Login n
     }
     if kind == 5 && state is .Start {
         if rest.len() != 4 { fail broken("the server sent a bad MD5 salt") }
-        if !is_loopback(dsn.host) { fail PgError { code: "weak_login", why: "MD5 logins are for this machine only" } }
+        if !dsn.host.starts_with("/") && !is_loopback(dsn.host) { fail PgError { code: "weak_login", why: "MD5 logins are for this machine only" } }
         send_text(fd, 'p', md5_answer(dsn.user, dsn.password, rest))?
         return .Hashed
     }
@@ -194,8 +194,13 @@ priv fn login_step(fd: std.os.Fd, dsn: Dsn, state: Login, body: [u8]) -> Login n
 priv fn login(fd: std.os.Fd, mut inbox: Inbox, dsn: Dsn) needs { std.sys.Net, std.sys.Random } fails { PgError } {
     let hello = std.bytes.Bytes.new()
     hello.push_u32_be(196_608)
-    for part in ["user", dsn.user.clone(), "database", dsn.database.clone(), "client_encoding", "UTF8", "application_name", "bcloud"] {
+    for part in ["user", dsn.user.clone(), "database", dsn.database.clone(), "client_encoding", "UTF8", "application_name", dsn.application.clone()] {
         hello.push_str(part)
+        hello.push_byte(0)
+    }
+    if !dsn.options.is_empty() {
+        hello.push_str("options\0")
+        hello.push_str(dsn.options)
         hello.push_byte(0)
     }
     hello.push_byte(0)

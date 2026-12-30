@@ -14,11 +14,11 @@ const FUNCTIONS: [str; 15] = [
     "bool_and", "bool_or", "lower", "upper", "length", "substr", "left", "right", "date_trunc", "now", "round", "abs", "array_length",
     "coalesce", "nullif",
 ]
-const TYPES: [str; 21] = [
+const TYPES: [str; 24] = [
     "int", "integer", "bigint", "smallint", "int2", "int4", "int8", "numeric", "decimal", "real", "float4", "float8", "text", "varchar",
-    "date", "time", "timestamp", "timestamptz", "interval", "boolean", "uuid",
+    "date", "time", "timestamp", "timestamptz", "interval", "boolean", "uuid", "bool", "json", "jsonb",
 ]
-const OPERATORS: [str; 18] = ["=", "<>", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "||", "~", "~*", "!~", "!~*", "~~"]
+const OPERATORS: [str; 27] = ["=", "<>", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "||", "~", "~*", "!~", "!~*", "~~", "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&"]
 const EXTRACT_FIELDS: [str; 14] = [
     "year", "month", "day", "hour", "minute", "second", "epoch", "dow", "isodow", "doy", "week", "quarter", "isoyear", "milliseconds",
 ]
@@ -71,6 +71,7 @@ priv struct P {
     loose: u64, aggregate: u64,
     nested_at: Vec<u64>,
     star: bool,
+    json_access: bool = false,
 }
 
 /// One output column of a select list.
@@ -127,12 +128,81 @@ priv fn P.deeper(mut p: P) fails { Refused } {
     if p.depth > MAX_DEPTH { fail p.no("a statement nested too deep") }
 }
 
+priv fn P.cte_labels(mut p: P) -> u64 fails { Refused } {
+    if !p.eat_punct("(") { return 0 }
+    let count = 0u64
+    loop {
+        let at = p.at()
+        let label = p.name()?
+        p.put(quote_name(label))
+        p.plan.nested.push(label)
+        p.nested_at.push(at)
+        count += 1
+        if !p.eat_punct(",") { break }
+    }
+    p.need_punct(")")?
+    count
+}
+
+priv fn P.values_rows(mut p: P) -> Vec<Item> fails { Refused } {
+    let items: Vec<Item> = []
+    loop {
+        p.need_punct("(")?
+        let n = 0u64
+        loop {
+            p.expr()?
+            n += 1
+            if !p.eat_punct(",") { break }
+        }
+        p.need_punct(")")?
+        if items.is_empty() {
+            for i in 0..n {
+                items.push(Item { star: false, safe: false })
+                p.plan.nested.push("column${i + 1}")
+                let at = p.at()
+                p.nested_at.push(at)
+            }
+        } else if n != items.len() { fail p.no("VALUES rows of different lengths") }
+        if !p.eat_punct(",") { break }
+    }
+    items
+}
+
+priv fn P.bound(mut p: P) fails { Refused } {
+    if p.kind() == Tok.Param { p.put(p.text().to_owned()); p.next() }
+    else { p.number()? }
+}
+
+priv fn P.array_suffix(mut p: P) fails { Refused } {
+    while p.eat_punct("[") { p.need_punct("]")? }
+}
+
+priv fn P.window_spec(mut p: P) fails { Refused } {
+    p.need("over")?
+    p.need_punct("(")?
+    if p.eat("partition") {
+        p.need("by")?
+        loop { p.expr()?; if !p.eat_punct(",") { break } }
+    }
+    if p.eat("order") {
+        p.need("by")?
+        loop {
+            p.expr()?
+            if !p.eat("asc") { let _ = p.eat("desc") }
+            if p.eat("nulls") && !p.eat("first") { p.need("last")? }
+            if !p.eat_punct(",") { break }
+        }
+    }
+    p.need_punct(")")?
+}
+
 // ---- Queries
 
 /// `outer`: this select list is what the caller sees.
 priv fn P.query(mut p: P, outer: bool) -> Vec<Item> fails { Refused } {
     p.deeper()?
     if p.eat("with") {
+        let _ = p.eat("recursive")
         loop {
             let at = p.at()
             let name = p.name()?
@@ -140,9 +210,12 @@ priv fn P.query(mut p: P, outer: bool) -> Vec<Item> fails { Refused } {
             for old in p.plan.ctes { if old == name { fail Refused { why: "two WITH queries of one name", at } } }
             p.plan.ctes.push(name.clone())
             p.plan.derived.push(move name)
+            let labels = p.cte_labels()?
             p.need("as")?
             p.need_punct("(")?
-            let _ = p.query(false)?
+            let body = p.query(false)?
+            // Renaming unknown columns could hide a sensitive origin.
+            if labels > 0 && (any_star(body) || labels > body.len()) { fail p.no("unsafe WITH column list") }
             p.need_punct(")")?
             if !p.eat_punct(",") { break }
         }
@@ -169,8 +242,8 @@ priv fn P.query(mut p: P, outer: bool) -> Vec<Item> fails { Refused } {
             if !p.eat_punct(",") { break }
         }
     }
-    if p.eat("limit") { p.number()? }
-    if p.eat("offset") { p.number()? }
+    if p.eat("limit") { p.bound()? }
+    if p.eat("offset") { p.bound()? }
     p.depth -= 1
     items
 }
@@ -206,15 +279,25 @@ priv fn P.arm(mut p: P, outer: bool) -> Vec<Item> fails { Refused } {
         p.need_punct(")")?
         return items
     }
+    if !outer && p.eat("values") { return p.values_rows()? }
     p.need("select")?
     let distinct = p.eat("distinct")
+    let distinct_on = distinct && p.eat("on")
+    if distinct_on {
+        p.need_punct("(")?
+        loop {
+            if p.sort_key()? { fail p.no("a position in DISTINCT ON") }
+            if !p.eat_punct(",") { break }
+        }
+        p.need_punct(")")?
+    }
     if !distinct { let _ = p.eat("all") }
     let items: Vec<Item> = []
     loop {
         items.push(p.item(outer)?)
         if !p.eat_punct(",") { break }
     }
-    if distinct { p.by_position(outer, items)? }
+    if distinct && !distinct_on { p.by_position(outer, items)? }
     if p.eat("from") {
         loop {
             p.joined()?
@@ -305,6 +388,7 @@ priv fn P.joined(mut p: P) fails { Refused } {
 }
 
 priv fn P.source(mut p: P) fails { Refused } {
+    if p.eat("lateral") && !p.is_punct("(") { fail p.no("LATERAL needs a read-only subquery") }
     if p.eat_punct("(") {
         if !p.is_word("select") && !p.is_word("with") { fail p.no("a form of FROM that is not on the allowlist") }
         let _ = p.query(false)?
@@ -355,6 +439,12 @@ priv fn P.operator(mut p: P) -> bool fails { Refused } {
             p.type_name()?
             continue
         }
+        if p.is_word("at") && p.peek_word(1, "time") {
+            p.need("at")?
+            p.need("time")?
+            p.need("zone")?
+            return true
+        }
         if p.is_word("is") {
             p.need("is")?
             let _ = p.eat("not")
@@ -376,6 +466,9 @@ priv fn P.operator(mut p: P) -> bool fails { Refused } {
     }
     if p.kind() == Tok.Op {
         if !bcloud.names.one_of(p.text(), OPERATORS) { fail p.no("an operator that is not on the allowlist") }
+        if bcloud.names.one_of(p.text(), ["->", "->>", "#>", "#>>", "?", "?|", "?&", "@>", "<@"]) {
+            p.json_access = true
+        }
         p.put(p.text().to_owned())
         p.next()
         return true
@@ -388,7 +481,8 @@ priv fn P.operator(mut p: P) -> bool fails { Refused } {
 priv fn P.type_name(mut p: P) fails { Refused } {
     if p.kind() == Tok.Word && p.text() == "double" {
         p.need("double")?
-        return p.need("precision")?
+        p.need("precision")?
+        return p.array_suffix()?
     }
     if p.kind() != Tok.Word || !bcloud.names.one_of(p.text(), TYPES) { fail p.no("a type that is not on the allowlist") }
     p.put(p.text().to_owned())
@@ -399,6 +493,7 @@ priv fn P.type_name(mut p: P) fails { Refused } {
         if p.eat_punct(",") { p.number()? }
         p.need_punct(")")?
     }
+    p.array_suffix()?
     if p.is_punct("(") || p.is_punct(".") { fail p.no("a type that is not on the allowlist") }
 }
 
@@ -417,6 +512,12 @@ priv fn P.literal(mut p: P) { p.put("'${p.text().to_owned().replace("'", "''")}'
 
 priv fn P.operand(mut p: P) fails { Refused } {
     while p.is_word("not") || p.is_op("-") || p.is_op("+") { p.put(std.text.ascii_upper_str(p.text().to_owned())); p.next() }
+    if p.kind() == Tok.Param { p.put(p.text().to_owned()); p.next(); return }
+    if p.eat("array") {
+        p.need_punct("[")?
+        if !p.is_punct("]") { loop { p.expr()?; if !p.eat_punct(",") { break } } }
+        return p.need_punct("]")?
+    }
     if p.kind() == Tok.Text { p.literal(); return }
     if p.kind() == Tok.Number { p.number()?; return }
     if p.eat("null") || p.eat("true") || p.eat("false") { return }
@@ -481,37 +582,47 @@ priv fn P.call(mut p: P) fails { Refused } {
         return p.need_punct(")")?
     }
     let sums = bcloud.names.one_of(name, AGGREGATES)
-    if !sums && !bcloud.names.one_of(name, FUNCTIONS) { fail p.no("a function that is not on the allowlist") }
+    let aggregate = sums || name == "bool_and" || name == "bool_or"
+    let window = bcloud.names.one_of(name, ["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "lag", "lead", "first_value", "last_value", "nth_value", "ntile"])
+    if !aggregate && !window && !bcloud.names.one_of(name, FUNCTIONS) { fail p.no("a function that is not on the allowlist") }
     p.next()
     p.put(if name == "coalesce" || name == "nullif" { std.text.ascii_upper_str(name) } else { "pg_catalog.$name" })
     p.need_punct("(")?
     if name == "count" && p.is_op("*") {
         p.put("*")
         p.next()
-        return p.need_punct(")")?
+    } else if name != "now" && !(window && p.is_punct(")")) {
+        if sums { p.aggregate += 1 }
+        if aggregate { let _ = p.eat("distinct") }
+        loop { p.expr()?; if !p.eat_punct(",") { break } }
+        if sums { p.aggregate -= 1 }
     }
-    if name == "now" { return p.need_punct(")")? }
-    if sums { p.aggregate += 1; let _ = p.eat("distinct") }
-    loop { p.expr()?; if !p.eat_punct(",") { break } }
-    if sums { p.aggregate -= 1 }
     p.need_punct(")")?
+    if aggregate && p.eat("filter") {
+        p.need_punct("(")?
+        p.need("where")?
+        p.expr()?
+        p.need_punct(")")?
+    }
+    if window || (aggregate && p.is_word("over")) { p.window_spec()? }
 }
 
 // ---- The whole statement
 
 /// Reads one statement, or says why it may not run. `extra` are more sensitive column names.
 pub fn plan(text: str, extra: Vec<str>) -> Plan fails { Refused } {
-    parse_plan(text, extra, false)?
+    bound_plan(text, extra, false, [])?
 }
 
 /// Only the parser supplies EXPLAIN options. Keep the references for catalog checks.
 pub fn explain(text: str, extra: Vec<str>) -> Plan fails { Refused } {
-    parse_plan(text, extra, true)?
+    bound_plan(text, extra, true, [])?
 }
 
-priv fn parse_plan(text: str, extra: Vec<str>, summary: bool) -> Plan fails { Refused } {
+pub fn bound_plan(text: str, extra: Vec<str>, summary: bool, params: Vec<str>) -> Plan fails { Refused } {
     let empty = Plan { kind: .Rows, sql: "", tables: [], derived: [], ctes: [], refs: [], aliases: [], nested: [], safe_numbers: [], ordered: false }
     let p = P { toks: lex(text)?, i: 0, depth: 0, plan: move empty, loose: 0, aggregate: 0, nested_at: [], star: false }
+    check_params(p.toks, params)?
     if !summary && p.eat("show") {
         p.plan.kind = .Setting
         if p.kind() != Tok.Word || !bcloud.names.one_of(p.text(), SETTINGS) { fail p.no("a setting that is not on the allowlist") }
@@ -537,6 +648,10 @@ priv fn parse_plan(text: str, extra: Vec<str>, summary: bool) -> Plan fails { Re
     }
     if p.is_punct(";") { p.next() }
     if p.kind() != Tok.End { fail p.no("more than one statement, or a form that is not on the allowlist") }
+    if p.json_access {
+        for t in p.toks { if t.kind == Tok.Text && sensitive_path(t.text, extra) { fail p.no("a sensitive JSON key") } }
+        for v in params { if sensitive_path(v, extra) { fail p.no("a sensitive JSON key") } }
+    }
     check_names(p, extra)?
     let P { plan, .. } = move p
     plan

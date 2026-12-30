@@ -49,7 +49,7 @@ priv fn summarize(raw: str, plan: bcloud.sql.Plan) -> Summary fails { PgError } 
     out
 }
 
-priv fn explain_now(dsn: Dsn, cfg: bcloud.config.Config, plan: bcloud.sql.Plan) -> Summary needs { std.sys.Dns, std.sys.Net, std.sys.Random } fails { PgError } {
+priv fn explain_now(dsn: Dsn, cfg: bcloud.config.Config, plan: bcloud.sql.Plan, params: Vec<str>) -> Summary needs { std.sys.Dns, std.sys.Unix, std.sys.Net, std.sys.Random } fails { PgError } {
     let fd = connect(dsn)?
     defer std.sys.Net.close_quiet(move fd)
     let s = session(cfg)
@@ -57,17 +57,16 @@ priv fn explain_now(dsn: Dsn, cfg: bcloud.config.Config, plan: bcloud.sql.Plan) 
     check_tables(fd, mut s, plan)?
     let list = describe(fd, mut s, plan.sql)?
     if list.len() != 1 || list[0].kind != JSON || list[0].table != 0 { fail invalid_plan() }
-    let reply = execute(fd, mut s, 2)?
+    let reply = execute(fd, mut s, params, 2)?
     send(fd, 'X', b"")?
     if reply.more || reply.rows.len() != 1 || reply.rows[0].len() != 1 { fail invalid_plan() }
     summarize(text_at(reply.rows[0], 0), plan)?
 }
 
-pub fn explain(url: str, cfg: bcloud.config.Config, sql: str) -> Summary needs { std.sys.Dns, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { PgError } {
-    let plan = bcloud.sql.explain(sql, cfg.sensitive_columns) catch { e => fail PgError { code: "sql_refused", why: e.message() } }
-    let dsn = parse_dsn(url)?
+pub fn explain(dsn: Dsn, cfg: bcloud.config.Config, sql: str, params: Vec<str>) -> Summary needs { std.sys.Dns, std.sys.Unix, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { PgError } {
+    let plan = bcloud.sql.bound_plan(sql, cfg.sensitive_columns, true, params) catch { e => fail PgError { code: "sql_refused", why: e.message() } }
     check_host(dsn, cfg.allowed_db_hosts)?
-    try { with_timeout(std.time.seconds(LIMIT_SECONDS)) { explain_now(dsn, cfg, plan)? } } catch {
+    try { with_timeout(std.time.seconds(LIMIT_SECONDS)) { explain_now(dsn, cfg, plan, params)? } } catch {
         std.tasks.Timeout { .. } => fail PgError { code: "timeout", why: "the database did not answer in time" },
         _ => ?,
     }

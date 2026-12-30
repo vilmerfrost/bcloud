@@ -25,13 +25,13 @@ test "sql: what may not" {
         "TRUNCATE t", "SELECT 1; DROP TABLE t", "SELECT 1;;", "WITH x AS (DELETE FROM t RETURNING id) SELECT id FROM x", "SELECT id INTO u FROM t",
         "SELECT id FROM t FOR UPDATE", "EXPLAIN ANALYZE SELECT 1", "EXPLAIN (ANALYZE) SELECT 1", "EXPLAIN (COSTS OFF, ANALYZE) SELECT 1", "SHOW ALL",
         "SHOW primary_conninfo", "TABLE users", "VALUES (1)", "PREPARE p AS SELECT 1", "EXECUTE p", "SELECT 1 /* open", "SELECT 'open", "SELECT \"open",
-        "SELECT $1", "SELECT $$a$$ x", "SELECT E'\\' || pg_read_file(1) --'", "SELECT B'1'", "SELECT id FROM t WHERE a @> b", "SELECT data->>'token' FROM t", "SELECT data#>>'{a}' FROM t",
+        "SELECT $1", "SELECT $$a$$ x", "SELECT E'\\' || pg_read_file(1) --'", "SELECT B'1'", "SELECT id FROM t WHERE a @@ b", "SELECT data->>'token' FROM t", "SELECT data#>>'{a,password}' FROM t",
         // functions
         "SELECT pg_read_file('/etc/passwd')", "SELECT U&\"pg_\\0072ead_file\"('/etc/passwd')", "SELECT U&\"pg!0072ead_file\" UESCAPE '!' ('/etc/passwd')",
         "SELECT \"pg_read_file\"('x')", "SELECT pg_catalog.pg_read_file('x')", "SELECT database_to_xml(true, true, '')", "SELECT query_to_xml('select 1', true, true, '')",
         "SELECT lo_import('/etc/passwd')", "SELECT * FROM dblink('x', 'y')", "SELECT dblink('x')", "SELECT row_to_json(u) FROM users u", "SELECT to_json(id) FROM t",
         "SELECT to_jsonb(id) FROM t", "SELECT json_agg(u) FROM users u", "SELECT string_agg(name, ',') FROM t", "SELECT ascii(name) FROM t", "SELECT current_setting('x')",
-        "SELECT md5(name) FROM t", "SELECT count(id) FILTER (WHERE id > 1) FROM t", "SELECT sum(id) OVER () FROM t", "SELECT generate_series(1, 10)", "SELECT pg_sleep(1)",
+        "SELECT md5(name) FROM t", "SELECT count(id) FILTER (WHERE password IS NULL) FROM t", "SELECT sum(id) OVER (ORDER BY password) FROM t", "SELECT generate_series(1, 10)", "SELECT pg_sleep(1)",
         // rows as values
         "SELECT u FROM users u", "SELECT users FROM users", "SELECT users::text FROM users", "SELECT (users)::text FROM users", "SELECT count(u) FROM users u",
         "SELECT (u.*)::text FROM users u", "SELECT ROW(u.*) FROM users u", "SELECT (u).password FROM users u", "SELECT id FROM users u WHERE u::text LIKE '%a%'",
@@ -41,7 +41,7 @@ test "sql: what may not" {
         "SELECT length(password_hash) FROM users", "SELECT password_hash::text FROM users", "SELECT password_hash || '' FROM users", "SELECT (password_hash) FROM users",
         "SELECT id FROM users WHERE password_hash LIKE 'a%'", "SELECT id FROM users ORDER BY password_hash", "SELECT password_hash AS p FROM users ORDER BY p",
         "SELECT password_hash FROM users ORDER BY 1", "SELECT password_hash FROM users ORDER BY (1)", "SELECT * FROM users ORDER BY 3", "SELECT count(*) FROM users GROUP BY token",
-        "SELECT p FROM (SELECT password_hash AS p FROM users) s", "WITH c AS (SELECT password_hash AS p FROM users) SELECT p FROM c", "WITH c(p) AS (SELECT id FROM users) SELECT p FROM c",
+        "SELECT p FROM (SELECT password_hash AS p FROM users) s", "WITH c AS (SELECT password_hash AS p FROM users) SELECT p FROM c", "WITH c(p) AS (SELECT * FROM users) SELECT p FROM c",
         "SELECT c FROM users u(a, b, c)", "SELECT c FROM users AS count(a, b, c)", "SELECT id FROM (SELECT id FROM users) s(a)", "SELECT max(password_hash) FROM users",
         "SELECT CASE WHEN password_hash > 'm' THEN 1 END FROM users", "SELECT (SELECT password_hash FROM users LIMIT 1)", "SELECT id FROM users JOIN t USING (password_hash)",
         "SELECT id FROM (SELECT * FROM users ORDER BY 3) s", "SELECT id FROM (SELECT * FROM a UNION SELECT * FROM b) s", "SELECT U&\"p\\0061ssword\"::text FROM users",
@@ -77,6 +77,52 @@ test "sql: against the catalog" {
         let held = try { check_catalog(p, [view_.clone()], ["to_json"])?; false } catch { Refused { .. } => true }
         std.test.assert_eq(q, held, true)
     }
+}
+
+test "sql: PostgreSQL read forms in both modes" {
+    for q in [
+        "SELECT id FROM t WHERE a @> b", "SELECT data#>>'{a}' FROM t", "SELECT count(id) FILTER (WHERE id > 1) FROM t", "SELECT sum(id) OVER () FROM t",
+        "WITH c(p) AS (SELECT id FROM users) SELECT p FROM c",
+        "SELECT DISTINCT ON (e.id) e.*, e.data::jsonb->'item'->>'name' AS label FROM events e ORDER BY e.id, e.created_at DESC",
+        "WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n<4) SELECT n FROM seq",
+        "WITH a AS (VALUES (1),(2)), b AS (SELECT column1 AS n FROM a) SELECT n FROM b",
+        "SELECT coalesce(nullif(data::json->>'kind', ''), 'other'), data #> '{a,0}', data #>> '{a,name}' FROM t",
+        "SELECT data ? 'k', data ?| ARRAY['a','b'], data ?& '{a,b}'::text[], data @> '{}'::jsonb, '{}'::jsonb <@ data FROM t",
+        "SELECT CASE WHEN x THEN y AT TIME ZONE 'UTC' ELSE now() - INTERVAL '1 day' END FROM t",
+        "SELECT count(*) FILTER (WHERE active) OVER (PARTITION BY org ORDER BY id DESC), row_number() OVER (ORDER BY id) FROM users",
+        "SELECT u.id, x.n FROM users u LEFT JOIN LATERAL (SELECT count(*) AS n FROM posts p WHERE p.uid=u.id) x ON true",
+    ] {
+        std.test.assert_eq(q, passes(q), true)
+        assert explain(q, [])?.sql.starts_with("EXPLAIN (FORMAT JSON) SELECT") || explain(q, [])?.sql.starts_with("EXPLAIN (FORMAT JSON) WITH")
+    }
+    for kind in ["jsonb","json","text","int","bigint","uuid","timestamptz","numeric","boolean","date","text[]","int[][]","numeric(10,2)"] {
+        assert passes("SELECT x::$kind FROM t")
+    }
+}
+
+test "sql: all CTE bodies and nested expressions must read" {
+    for bad in [
+        "INSERT INTO t VALUES (1)", "UPDATE t SET a=1", "DELETE FROM t RETURNING a", "MERGE INTO t USING u ON true WHEN MATCHED THEN DELETE",
+        "CREATE TABLE t(a int)", "TRUNCATE t", "DROP TABLE t", "ALTER TABLE t RENAME TO u", "GRANT ALL ON t TO x", "REVOKE ALL ON t FROM x",
+        "COPY t TO STDOUT", "CALL f()", "DO 'x'", "SET role x", "LOCK TABLE t", "VACUUM", "SELECT 1; SELECT 2", "SELECT 1; DROP TABLE t",
+        "SELECT pg_terminate_backend(1)", "SELECT pg_read_file('x')", "SELECT nextval('x')", "SELECT set_config('x','y',true)",
+        "SELECT * FROM t FOR SHARE", "SELECT x INTO y FROM t", "SELECT 1 FROM t CROSS JOIN LATERAL (DELETE FROM t) d",
+        "SELECT count(*) FILTER (WHERE pg_sleep(1)) FROM t", "SELECT rank() OVER (ORDER BY pg_read_file('x'))",
+    ] {
+        for q in [bad.clone(), "WITH d AS ($bad) SELECT * FROM d", "WITH RECURSIVE ok AS (VALUES (1)), d AS ($bad) SELECT * FROM ok"] {
+            std.test.assert_eq(q, passes(q), false)
+            assert (try explain(q, [])) is .Err(_)
+        }
+    }
+}
+
+test "sql: placeholders ignore quotes and comments, never become literals" {
+    let a = bound_plan("SELECT $2::text, $1::int, $2, '$3' /* $4 */ LIMIT $1", [], false, ["1", "data; DROP TABLE t"])?
+    assert !a.sql.contains("DROP") && a.sql.contains("$2") && a.sql.contains("LIMIT $1")
+    for q in ["SELECT $0", "SELECT $01", "SELECT $2", "SELECT $1x", "SELECT $999999999999999999", "SELECT '$1'", "SELECT 1 -- $1"] {
+        assert (try bound_plan(q, [], true, ["x"])) is .Err(_)
+    }
+    assert (try bound_plan("SELECT data->>$1 FROM t", [], false, ["token"])) is .Err(_)
 }
 
 test "sql: hostile sizes" {

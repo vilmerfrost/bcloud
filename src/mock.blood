@@ -24,7 +24,7 @@ pub struct Script {
 }
 
 /// What the server saw: the statements, and every byte of the login.
-pub struct Seen { pub parses: u64 = 0, pub statements: Vec<str>, pub login: Vec<u8>, pub ready: bool }
+pub struct Seen { pub parses: u64 = 0, pub bind: Vec<u8> = [], pub statements: Vec<str>, pub login: Vec<u8>, pub ready: bool }
 
 priv struct Peer { rx: std.bytes.Bytes }
 
@@ -223,7 +223,7 @@ priv fn converse(fd: std.os.Fd, mut p: Peer, s: Script, mut seen: Seen) needs { 
                 for row in c.rows { put_row(mut out, row) }
                 put(mut out, 'C', b"SELECT\0")
             } }
-        } else if m.0 == 'B' { put(mut out, '2', b"") } else if m.0 == 'S' { put(mut out, 'Z', b"T") }
+        } else if m.0 == 'B' { seen.bind = m.1.clone(); put(mut out, '2', b"") } else if m.0 == 'S' { put(mut out, 'Z', b"T") }
         if out.len() > 0 && !send(fd, out) { return }
     }
 }
@@ -232,6 +232,17 @@ priv fn converse(fd: std.os.Fd, mut p: Peer, s: Script, mut seen: Seen) needs { 
 pub fn postgres(listener: std.os.Fd, s: Script) -> Seen needs { std.sys.Net } {
     let seen = Seen { statements: [], login: [], ready: false }
     let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return seen }
+    defer std.sys.Net.close_quiet(move fd)
+    let p = Peer { rx: std.bytes.Bytes.new() }
+    seen.ready = login(fd, mut p, s, mut seen)
+    if seen.ready { converse(fd, mut p, s, mut seen) }
+    seen
+}
+
+/// One PostgreSQL session on a disposable Unix socket.
+pub fn postgres_socket(listener: std.os.Fd, s: Script) -> Seen needs { std.sys.Net, std.sys.Unix } {
+    let seen = Seen { statements: [], login: [], ready: false }
+    let fd = std.sys.Unix.accept(listener) catch { std.sys.IoError { .. } => return seen }
     defer std.sys.Net.close_quiet(move fd)
     let p = Peer { rx: std.bytes.Bytes.new() }
     seen.ready = login(fd, mut p, s, mut seen)

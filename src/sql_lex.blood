@@ -5,7 +5,7 @@ namespace bcloud.sql
 // these tokens, so PostgreSQL never sees the text that came in.
 
 /// Why a statement was refused. `why` is a fixed text and never repeats a part of the statement.
-pub struct Refused { pub why: str, pub at: u64 = 0 }
+pub struct Refused { pub why: str, pub at: u64 = 0, pub parameter: bool = false }
 
 pub fn Refused.message(r: Refused) -> str { "refused: ${r.why} (at byte ${r.at})" }
 
@@ -14,7 +14,7 @@ pub const MAX_SQL: u64 = 65_536
 const MAX_NAME: u64 = 63
 
 @derive(Copy, Eq)
-priv enum Tok { Word, Quoted, Text, Number, Op, Punct, End }
+priv enum Tok { Word, Quoted, Text, Number, Param, Op, Punct, End }
 
 priv struct Token { kind: Tok, text: str, at: u64 }
 
@@ -159,9 +159,16 @@ priv fn lex_one(s: str, at: u64, mut end: u64) -> Token fails { Refused } {
     }
     if b == '$' {
         let i = at + 1
-        if std.text.is_ascii_digit(next) { fail Refused { why: "a parameter", at } }
+        if std.text.is_ascii_digit(next) {
+            while std.text.is_ascii_digit(at_byte(s, i)) { i += 1 }
+            if next == '0' || i - at > 4 || is_name_byte(at_byte(s, i)) {
+                fail Refused { why: "expected a parameter from $1 through $256 for --param", at, parameter: true }
+            }
+            end = i
+            return Token { kind: .Param, text: s[at..i].clone(), at }
+        }
         while i < s.len() && is_name_byte(s.byte(i)) && s.byte(i) != '$' { i += 1 }
-        if at_byte(s, i) != '$' { fail Refused { why: "a lone dollar sign", at } }
+        if at_byte(s, i) != '$' { fail Refused { why: "expected a positional parameter for --param", at, parameter: true } }
         let tag = s[at..i + 1].clone()
         let close = s.find_from(tag, i + 1) catch { NotFound { .. } => fail Refused { why: "a dollar quote that never closes", at } }
         end = close + tag.len()
@@ -181,7 +188,7 @@ priv fn lex_one(s: str, at: u64, mut end: u64) -> Token fails { Refused } {
         return Token { kind: .Op, text: s[at..i].clone(), at }
     }
     if b == ':' && next == ':' { end = at + 2; return Token { kind: .Punct, text: "::", at } }
-    if b == '(' || b == ')' || b == ',' || b == '.' || b == ';' {
+    if b == '(' || b == ')' || b == ',' || b == '.' || b == ';' || b == '[' || b == ']' {
         end = at + 1
         return Token { kind: .Punct, text: s[at..at + 1].clone(), at }
     }

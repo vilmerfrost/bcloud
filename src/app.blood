@@ -35,12 +35,26 @@ pub const WITHHELD: str = "{\"ok\":false,\"error\":{\"code\":\"withheld\",\"mess
 
 // ---- PostgreSQL
 
-pub struct PgCall { pub url_env: str = "", pub env_file: str = "", pub key: str = "", pub max_rows: u64 = 100 }
+pub struct PgCall { pub dsn: str = "", pub params: Vec<str> = [], pub url_env: str = "", pub env_file: str = "", pub key: str = "", pub max_rows: u64 = 100 }
 
-/// The connection URL comes from the environment or from a file, never from the command line, where every other user
-/// of the machine could read it.
+/// Prefer an environment handle so passwords stay out of process listings.
 priv fn url_of(s: Settings, c: PgCall) -> str needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    if c.dsn != "" {
+        if c.env_file != "" || c.url_env != "" || c.key != "" { fail usage("--dsn conflicts with --env-file, --url-env and --key") }
+        if c.dsn == "auto" {
+            if std.sys.Env.var("TEST_POSTGRES_DSN") is .Some(v) && !v.is_empty() { return v.clone() }
+            if std.sys.Env.var("TEST_POSTGRES_URL") is .Some(v) && !v.is_empty() { return v.clone() }
+            if s.database_url != "" { return s.database_url.clone() }
+            return "postgresql:///"
+        }
+        if c.dsn == "env" { return "postgresql:///" }
+        if !c.dsn.contains("=") && !c.dsn.contains("://") {
+            return std.sys.Env.var(c.dsn) ?? fail usage("--dsn needs a PostgreSQL DSN, auto, env or a set variable")
+        }
+        return c.dsn.clone()
+    }
     if c.env_file != "" {
+        if c.url_env != "" { fail usage("--env-file conflicts with --url-env") }
         return try { bcloud.env.connection_url(s.root, c.env_file, if c.key == "" { "DATABASE_URL" } else { c.key })? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
     }
     if c.key != "" { fail usage("--key needs --env-file") }
@@ -49,16 +63,39 @@ priv fn url_of(s: Settings, c: PgCall) -> str needs { std.sys.Env, std.sys.Fs } 
     s.database_url.clone()
 }
 
+priv fn database(s: Settings, c: PgCall) -> bcloud.pg.Dsn needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let raw = url_of(s, c)?
+    let defaults = bcloud.pg.Defaults {
+        host: std.sys.Env.var("PGHOST") ?? "", port: std.sys.Env.var("PGPORT") ?? "",
+        database: std.sys.Env.var("PGDATABASE") ?? "", user: std.sys.Env.var("PGUSER") ?? "",
+    }
+    try {
+        if defaults.host == "" && defaults.port == "" && defaults.user == "" && defaults.database == "" { bcloud.pg.parse_dsn(raw)? }
+        else { bcloud.pg.resolve(raw, defaults)? }
+    } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+}
+
+priv fn preflight(sql: str, cfg: bcloud.config.Config, c: PgCall, summary: bool) fails { Failure } {
+    let _ = try {
+        if !c.params.is_empty() { bcloud.sql.bound_plan(sql, cfg.sensitive_columns, summary, c.params)? }
+        else if summary { bcloud.sql.explain(sql, cfg.sensitive_columns)? }
+        else { bcloud.sql.plan(sql, cfg.sensitive_columns)? }
+    } catch { e => {
+        if e.parameter { fail usage(e.message()) }
+        fail Failure { code: "sql_refused", why: e.message() }
+    } }
+}
+
 priv fn config(s: Settings) -> bcloud.config.Config needs { std.sys.Fs } fails { Failure } {
     try { bcloud.config.load(s.root)? } catch { e => fail Failure { code: "bad_config", why: e.why.clone() } }
 }
 
-pub fn pg_query(s: Settings, sql: str, c: PgCall) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { Failure } {
+pub fn pg_query(s: Settings, sql: str, c: PgCall) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
     let cfg = config(s)?
     // Before the URL is even read.
-    let _ = try { bcloud.sql.plan(sql, cfg.sensitive_columns)? } catch { e => fail Failure { code: "sql_refused", why: e.message() } }
-    let url = url_of(s, c)?
-    let a = try { bcloud.pg.query(url, cfg, sql, c.max_rows)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    preflight(sql, cfg, c, false)?
+    let dsn = database(s, c)?
+    let a = try { bcloud.pg.query(dsn, cfg, sql, c.params, c.max_rows)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
     let heads: Vec<str> = []
     let names: Vec<str> = []
     for col in a.columns {
@@ -82,26 +119,50 @@ pub fn pg_query(s: Settings, sql: str, c: PgCall) -> Result_ needs { std.sys.Dns
         lines.push(std.text.join(ts, " | "))
     }
     lines.push(if a.more { "(${a.rows.len()} rows, and there are more)" } else { "(${a.rows.len()} rows)" })
-    Result_ { json: "{\"ok\":true,\"columns\":[${std.text.join(heads, ",")}],\"rows\":[${std.text.join(rows, ",")}],\"more\":${b(a.more)}}", text: std.text.join(lines, "\n"), bad: false }
+    Result_ { json: "{\"ok\":true,\"target\":${bcloud.pg.target(dsn)},\"columns\":[${std.text.join(heads, ",")}],\"rows\":[${std.text.join(rows, ",")}],\"more\":${b(a.more)}}", text: std.text.join(lines, "\n"), bad: false }
 }
 
-pub fn pg_explain(s: Settings, sql: str, c: PgCall, warn: bool) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { Failure } {
+pub fn pg_explain(s: Settings, sql: str, c: PgCall, warn: bool) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
     let cfg = config(s)?
-    let _ = try { bcloud.sql.explain(sql, cfg.sensitive_columns)? } catch { e => fail Failure { code: "sql_refused", why: e.message() } }
-    let url = url_of(s, c)?
-    let a = try { bcloud.pg.explain(url, cfg, sql)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    preflight(sql, cfg, c, true)?
+    let dsn = database(s, c)?
+    let a = try { bcloud.pg.explain(dsn, cfg, sql, c.params)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
     let warnings: Vec<str> = []
     if warn { for table in a.tables { warnings.push("Seq Scan on $table") } }
     let shown = if warnings.is_empty() { "none" } else { std.text.join(warnings, ", ") }
     let text = "Total cost: ${a.total_cost}\nEstimated rows: ${a.estimated_rows}\nPlan nodes: ${a.nodes}\nSequential scans: ${a.seq_scans}\nWarnings: $shown"
-    let json = "{\"ok\":true,\"total_cost\":${a.total_cost},\"estimated_rows\":${a.estimated_rows},\"plan_nodes\":${a.nodes},\"seq_scans\":${a.seq_scans},\"warnings\":${bcloud.clean.quote_all(warnings)}}"
+    let json = "{\"ok\":true,\"target\":${bcloud.pg.target(dsn)},\"total_cost\":${a.total_cost},\"estimated_rows\":${a.estimated_rows},\"plan_nodes\":${a.nodes},\"seq_scans\":${a.seq_scans},\"warnings\":${bcloud.clean.quote_all(warnings)}}"
     Result_ { json, text, bad: false }
 }
 
-pub fn pg_schema(s: Settings, table: str, c: PgCall) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { Failure } {
+/// Every statement gets its own connection and verified read-only transaction.
+/// A refused or failed plan leaves subsequent statements independent.
+pub fn pg_batch(s: Settings, statements: Vec<str>, c: PgCall, warn: bool) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
+    if statements.is_empty() || statements.len() > 64 { fail usage("give 1 to 64 --sql statements") }
     let cfg = config(s)?
-    let url = url_of(s, c)?
-    let list = try { bcloud.pg.schema(url, cfg, table)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
+    for sql in statements {
+        if sql.trim().is_empty() { fail usage("--sql needs a statement") }
+        try { preflight(sql, cfg, c, true)? } catch { e => { if e.code == "usage" { fail e } } }
+    }
+    let receipts: Vec<str> = []
+    let lines: Vec<str> = []
+    let bad = false
+    for i in 0..statements.len() {
+        let r = pg_explain(s, statements[i], c, warn) catch { e => {
+            if e.code == "usage" { fail e }
+            Result_ { json: error_json(e), text: e.why.clone(), bad: true }
+        } }
+        bad = bad || r.bad
+        receipts.push("{\"index\":${i + 1},\"result\":${r.json}}")
+        lines.push("Query ${i + 1}\n${r.text}")
+    }
+    Result_ { json: "{\"ok\":${b(!bad)},\"results\":[${std.text.join(receipts, ",")}]}", text: std.text.join(lines, "\n"), bad }
+}
+
+pub fn pg_schema(s: Settings, table: str, c: PgCall) -> Result_ needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { Failure } {
+    let cfg = config(s)?
+    let dsn = database(s, c)?
+    let list = try { bcloud.pg.schema(dsn, cfg, table)? } catch { e => fail Failure { code: e.code.clone(), why: e.why.clone() } }
     let tables: Vec<str> = []
     let lines: Vec<str> = []
     let i: u64 = 0
@@ -122,7 +183,7 @@ pub fn pg_schema(s: Settings, table: str, c: PgCall) -> Result_ needs { std.sys.
         i = j
     }
     if lines.len() == 0 { lines.push("no tables") }
-    Result_ { json: "{\"ok\":true,\"tables\":[${std.text.join(tables, ",")}]}", text: std.text.join(lines, "\n"), bad: false }
+    Result_ { json: "{\"ok\":true,\"target\":${bcloud.pg.target(dsn)},\"tables\":[${std.text.join(tables, ",")}]}", text: std.text.join(lines, "\n"), bad: false }
 }
 
 // ---- Files

@@ -7,7 +7,9 @@ namespace bcloud.pg
 /// server says is never passed on, because it quotes values: `invalid input syntax for type integer: "hunter2"`.
 pub struct PgError { pub code: str, pub why: str }
 
-pub struct Dsn { pub host: str, pub port: u16, pub user: str, priv password: str, pub database: str }
+pub struct Dsn { pub host: str, pub port: u16, pub user: str, priv password: str, pub database: str,
+    priv seconds: i64 = 10, priv application: str = "bcloud", priv options: str = "",
+}
 
 priv fn bad_url(why: str) -> PgError { PgError { code: "bad_url", why: why.clone() } }
 
@@ -26,67 +28,173 @@ priv fn port_of(s: str) -> u16 fails { PgError } {
 
 priv fn cut(s: str, at: u64) -> (str, str) { (s[0..at].clone(), s[at + 1..].clone()) }
 
-/// `postgres://user:password@host:port/database`. The password reaches to the last `@` of the authority, so it
-/// may hold `@`, `)` and `:`.
-pub fn parse_dsn(raw: str) -> Dsn fails { PgError } {
-    let s = raw.trim()
-    let skip: u64 = if s.starts_with("postgres://") { 11 } else if s.starts_with("postgresql://") { 13 } else { fail bad_url("the URL has to start with postgres:// or postgresql://") }
+/// Only missing coordinates inherit PG* defaults. Credentials are never
+/// taken from an unrelated connection.
+pub struct Defaults { pub host: str = "", pub port: str = "", pub user: str = "", pub database: str = "" }
+
+priv fn blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// libpq keyword pairs. Backslash quotes the next byte inside and outside quotes.
+priv fn keywords(s: str) -> Vec<(str, str)> fails { PgError } {
+    let parts: Vec<(str, str)> = []
+    let i = 0u64
+    while i < s.len() {
+        while i < s.len() && blank(s.byte(i)) { i += 1 }
+        if i == s.len() { break }
+        let start = i
+        while i < s.len() && !blank(s.byte(i)) && s.byte(i) != '=' { i += 1 }
+        let key = s[start..i].clone()
+        while i < s.len() && blank(s.byte(i)) { i += 1 }
+        if i == s.len() || s.byte(i) != '=' { fail bad_url("expected a keyword=value DSN") }
+        i += 1
+        while i < s.len() && blank(s.byte(i)) { i += 1 }
+        let quoted = i < s.len() && s.byte(i) == '\''
+        if quoted { i += 1 }
+        let value = std.bytes.Bytes.new()
+        while i < s.len() {
+            if quoted && s.byte(i) == '\'' || !quoted && blank(s.byte(i)) { break }
+            if s.byte(i) == '\\' {
+                i += 1
+                if i == s.len() { fail bad_url("unfinished escape in DSN") }
+            }
+            value.push_byte(s.byte(i))
+            i += 1
+        }
+        if quoted {
+            if i == s.len() { fail bad_url("unfinished quote in DSN") }
+            i += 1
+            if i < s.len() && !blank(s.byte(i)) { fail bad_url("expected space after quoted DSN option") }
+        }
+        parts.push((key, value.to_str() catch { _ => fail bad_url("invalid DSN text") }))
+    }
+    parts
+}
+
+priv fn uri(s: str) -> Vec<(str, str)> fails { PgError } {
+    let parts: Vec<(str, str)> = []
+    let skip: u64 = if s.starts_with("postgres://") { 11 } else { 13 }
     let rest = s[skip..].clone()
-    let q = std.text.find_byte_in(rest, 0, rest.len(), '?')
+    let q = rest.find("?") ?? rest.len()
     if q < rest.len() {
         let (main, query) = cut(rest, q)
         rest = main
         for part in query.split("&") {
-            if part.len() == 0 || part.starts_with("application_name=") || part.starts_with("connect_timeout=") { continue }
-            if part == "sslmode=disable" || part == "sslmode=prefer" || part == "sslmode=allow" { continue }
-            if part.starts_with("sslmode=") { fail bad_url("bcloud has no TLS, and this URL asks for it") }
-            // `host=`, `hostaddr=` and `service=` would lead somewhere else than the host that gets checked.
-            fail bad_url("the URL has an option that bcloud does not know")
+            if part.is_empty() { continue }
+            let eq = part.find("=") ?? fail bad_url("expected a DSN option")
+            let (k, v) = cut(part, eq)
+            parts.push((percent(k)?, percent(v)?))
         }
     }
-    let slash = std.text.find_byte_in(rest, 0, rest.len(), '/')
-    let database: str = ""
-    if slash < rest.len() {
-        let (main, db) = cut(rest, slash)
+    if (try rest.find("/")) is .Ok(i) {
+        let (main, db) = cut(rest, i)
         rest = main
-        database = percent(db)?
+        if !db.is_empty() { parts.push(("dbname", percent(db)?)) }
     }
-    let user: str = "postgres"
-    let password: str = ""
     let last: Option<u64> = .None
     for i in 0..rest.len() { if rest.byte(i) == '@' { last = .Some(i) } }
     if last is .Some(i) {
         let (info, host) = cut(rest, i)
         rest = host
-        let colon = std.text.find_byte_in(info, 0, info.len(), ':')
-        if colon < info.len() {
+        if (try info.find(":")) is .Ok(colon) {
             let (name, secret) = cut(info, colon)
-            user = percent(name)?
-            password = percent(secret)?
-        } else { user = percent(info)? }
+            parts.push(("user", percent(name)?))
+            parts.push(("password", percent(secret)?))
+        } else { parts.push(("user", percent(info)?)) }
     }
-    let host = rest.clone()
-    let port: u16 = 5432
     if rest.starts_with("[") {
-        let end = std.text.find_byte_in(rest, 0, rest.len(), ']')
-        if end == rest.len() { fail bad_url("the host is not complete") }
-        host = rest[1..end].clone()
+        let end = rest.find("]") ?? fail bad_url("the host is not complete")
+        let host = rest[1..end].clone()
+        if (try std.sys.Ipv6Addr.parse(host)) is .Err(_) { fail bad_url("invalid IPv6 host") }
+        parts.push(("host", host))
         if end + 1 < rest.len() {
             if rest.byte(end + 1) != ':' { fail bad_url("the host is not complete") }
-            port = port_of(rest[end + 2..].clone())?
+            parts.push(("port", rest[end + 2..].clone()))
         }
     } else {
-        let colon = std.text.find_byte_in(rest, 0, rest.len(), ':')
-        if colon < rest.len() {
-            let (name, number) = cut(rest, colon)
-            host = name
-            port = port_of(number)?
+        if (try rest.find(":")) is .Ok(colon) {
+            let (host, number) = cut(rest, colon)
+            rest = host
+            parts.push(("port", number))
+        }
+        if !rest.is_empty() { parts.push(("host", percent(rest)?)) }
+    }
+    parts
+}
+
+/// Do not forward arbitrary server switches. In particular no role, preload
+/// libraries, session authorization or read/write settings are accepted.
+priv fn startup_options(raw: str) -> str fails { PgError } {
+    let out: Vec<str> = []
+    let args = [v.clone() for v in raw.split(" ") if !v.is_empty()]
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "-c" && i < args.len() { arg = args[i].clone(); i += 1 }
+        else if arg.starts_with("-c") || arg.starts_with("--") { arg = arg[2..].clone() }
+        else { fail bad_url("expected -c name=value in options") }
+        let eq = arg.find("=") ?? fail bad_url("expected -c name=value in options")
+        let (key, value) = cut(arg, eq)
+        if !bcloud.names.one_of(bcloud.names.lower(key), ["search_path", "timezone", "statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout", "application_name", "datestyle"]) {
+            fail bad_url("unsupported startup option")
+        }
+        for j in 0..value.len() {
+            if !std.text.is_ascii_alnum(value.byte(j)) && std.bytes.find_byte(b"_.,:+/-", 0, 7, value.byte(j)) == 7 { fail bad_url("unsupported startup value") }
+        }
+        out.push("-c $key=$value")
+    }
+    std.text.join(out, " ")
+}
+
+pub fn parse_dsn(raw: str) -> Dsn fails { PgError } { resolve(raw, Defaults {})? }
+
+pub fn resolve(raw: str, defaults: Defaults) -> Dsn fails { PgError } {
+    let s = raw.trim()
+    if s.is_empty() || s.contains("\0") || s.len() > 8192 { fail bad_url("invalid DSN size or NUL") }
+    let parts = if s.starts_with("postgres://") || s.starts_with("postgresql://") { uri(s)? } else { keywords(s)? }
+    let d = Dsn { host: defaults.host.clone(), port: 5432, database: defaults.database.clone(), user: defaults.user.clone(), password: "" }
+    if d.user.is_empty() { d.user = "postgres" }
+    let port = defaults.port.clone()
+    let seen: Vec<str> = []
+    for pair in parts {
+        let key = pair.0.clone()
+        let v = pair.1.clone()
+        if seen.contains(key) { fail bad_url("repeated DSN field") }
+        seen.push(key.clone())
+        match key {
+            "host" => { d.host = v },
+            "port" => { if v.is_empty() { fail bad_url("empty port") }; port = v },
+            "dbname" => { d.database = v },
+            "user" => { d.user = v },
+            "password" => { d.password = v },
+            "application_name" => { d.application = v },
+            "options" => { d.options = startup_options(v)? },
+            "connect_timeout" => {
+                let n = std.num.parse_i64(v) ?? -1
+                if n < 0 { fail bad_url("invalid connect_timeout") }
+                if n > 0 { d.seconds = std.num.min(n, 30) }
+            }
+            "sslmode" => { if !bcloud.names.one_of(v, ["disable", "prefer", "allow"]) { fail bad_url("bcloud has no TLS, and this DSN asks for it") } }
+            _ => fail bad_url("unknown DSN option"),
         }
     }
-    if host.len() == 0 { host = "localhost" }
-    if user.len() == 0 { fail bad_url("the user is empty") }
-    if database.len() == 0 { database = user.clone() }
-    Dsn { host, port, user, password, database }
+    if d.user.is_empty() { fail bad_url("the user is empty") }
+    if !port.is_empty() { d.port = port_of(port)? }
+    if d.host.is_empty() { d.host = "localhost" }
+    if d.database.is_empty() { d.database = d.user.clone() }
+    if d.host.contains("@") || d.host.contains(",") || d.host.contains("=") || d.database.contains("@") || d.database.contains("=") {
+        fail bad_url("invalid target name")
+    }
+    d
+}
+
+/// Build a summary from the effective target only. Never copy the input
+/// authority, userinfo, options, or arbitrary query string into a receipt.
+pub fn target(d: Dsn) -> str {
+    let host = bcloud.clean.mask_known(d.host, [d.password.clone()])
+    let db = bcloud.clean.mask_known(d.database, [d.password.clone()])
+    let summary = "host=$host port=${d.port} dbname=$db"
+    "{\"host\":${bcloud.clean.quote(host)},\"port\":${d.port},\"database\":${bcloud.clean.quote(db)},\"dsn\":${bcloud.clean.quote(summary)}}"
 }
 
 /// This machine by name or number. Only a full address counts, so `127.1` and `2130706433` do not.
@@ -97,7 +205,7 @@ pub fn is_loopback(host: str) -> bool {
 }
 
 pub fn check_host(dsn: Dsn, allowed: Vec<str>) fails { PgError } {
-    if is_loopback(dsn.host) { return }
+    if dsn.host.starts_with("/") || is_loopback(dsn.host) { return }
     for a in allowed { if bcloud.names.lower(a) == bcloud.names.lower(dsn.host) { return } }
     fail PgError { code: "host_refused", why: "the database is not on this machine; name its host in allowed_db_hosts in bcloud.toml to allow it" }
 }
@@ -111,6 +219,36 @@ test "pg: connection URLs" {
         let why = try { let _ = parse_dsn(bad)?; "" } catch { e => "${e.code} ${e.why}" }
         assert why != "" && !why.contains("hunter22") && !why.contains("ter22")
     }
+}
+
+test "pg: btest socket URI, keyword escapes and target metadata" {
+    let a = parse_dsn("postgresql://app:never%20show@/migrated?host=%2Ftmp%2Fpg&port=6001&options=-c%20search_path%3Ddemo&sslmode=disable&connect_timeout=3&application_name=private")?
+    assert a.host == "/tmp/pg" && a.port == 6001 && a.user == "app" && a.database == "migrated"
+    assert a.options == "-c search_path=demo" && a.password == "never show" && a.seconds == 3 && a.application == "private"
+    check_host(a, [])?
+    let b = parse_dsn(r#"user = app password='never\' show' dbname=migrated host='/tmp/pg' port=6001 application_name=private options='-csearch_path=demo' sslmode=disable"#)?
+    assert b.password == "never' show" && target(b) == target(a)
+    let doc = target(a)
+    assert std.json.Value.parse(doc)?.is_object() && doc.contains("/tmp/pg") && doc.contains("6001") && doc.contains("migrated")
+    for secret in ["never", "show", "app", "private", "demo", "password"] { assert !doc.contains(secret) }
+    assert !target(parse_dsn("password=masked host=/tmp/masked dbname=masked")?).contains("masked")
+    let defaults = Defaults { user: "reader", host: "/tmp/fallback", port: "6543", database: "fallback" }
+    let d = resolve("postgresql:///shop?sslmode=disable", defaults)?
+    assert d.user == "reader" && d.database == "shop" && d.port == 6543 && d.host == "/tmp/fallback"
+    let e = resolve("host=/tmp/pg port=5433", defaults)?
+    assert e.database == "fallback" && e.port == 5433 && e.host == "/tmp/pg"
+}
+
+test "pg: DSN failures never copy connection fields" {
+    for s in ["password=hidden host=x host=y", "password='hidden", "password=hidden port=65536", "password=hidden connect_timeout=x",
+        "password=hidden options='-c role=admin'", "password=hidden options='-c session_preload_libraries=hidden'", "password=hidden sslmode=require",
+        "postgresql:///db?host=/tmp/x&host=/tmp/hidden", "postgresql:///db?host=/tmp/pg&options=-c%20search_path%3Ddemo%5Chidden",
+        "postgres://u:hidden@localhost/db?hostaddr=198.51.100.1", "postgresql:///db?host=%00hidden"] {
+        let why = try { let _ = parse_dsn(s)?; "" } catch { e => e.why.clone() }
+        assert why != "" && !why.contains("hidden")
+    }
+    let d = parse_dsn("postgresql:///db?host=198.51.100.1")?
+    assert (try check_host(d, [])) is .Err(_)
 }
 
 test "pg: hosts" {
