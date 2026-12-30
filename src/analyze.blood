@@ -48,6 +48,20 @@ priv fn query_column(log: std.json.Value, table: str, col: str, extra: Vec<str>)
     false
 }
 
+// Accept a bare equality or PostgreSQL's (column)::text spelling. A function
+// argument such as lower(column) cannot use the same plain column index.
+priv fn filter_equality(words: Vec<str>, i: u64) -> bool {
+    if i > 0 && words[i-1] == "::" { return false }
+    let op = i+1
+    if at(words,op) == ")" {
+        if i == 0 || words[i-1] != "(" { return false }
+        if i >= 2 && !bcloud.names.one_of(words[i-2],["(","and","or"]) { return false }
+        if at(words,op+1) != "::" || at(words,op+2) != "text" { return false }
+        op += 3
+    }
+    at(words,op) == "=" && at(words,op+1) == "$?"
+}
+
 priv fn scan_context(node: std.json.Value, log: std.json.Value, t: Vec<str>, schema: Map<str,Width>, extra: Vec<str>) -> str fails { Failure } {
     let table = field(node,"Relation Name")
     let kept = metric(node,"Plan Rows",metric(node,"Actual Rows",0.0)?)?
@@ -69,8 +83,8 @@ priv fn scan_context(node: std.json.Value, log: std.json.Value, t: Vec<str>, sch
         }
         for i in 0..words.len() {
             let col = words[i].clone()
-            if !simple_name(col,extra) || !t.contains(col) || at(words,i+1) != "=" || at(words,i+2) != "$?" { continue }
-            if !schema.is_empty() && !schema.contains("$table.$col") && !schema.contains("public.$table.$col") { continue }
+            if !simple_name(col,extra) || !t.contains(col) || !filter_equality(words,i) { continue }
+            if !schema.is_empty() && !schema.contains(column_key(table,col)) { continue }
             if !query_column(log,table,col,extra) { continue }
             suggestion = "CREATE INDEX CONCURRENTLY ON \"$table\" (\"$col\");"
             break

@@ -1,5 +1,60 @@
 namespace bcloud.app
 
+test "v280: dropping NOT NULL accepts a null sample" {
+    let schema = schema_widths("CREATE TABLE users (role text NOT NULL)")?
+    let rows = document(r#"[{"role":null}]"#)?
+    let drop = review("ALTER TABLE users ALTER COLUMN role DROP NOT NULL",mut schema,rows,false)?
+    assert !drop.bad && drop.json.contains("\"samples_checked\":1") && drop.json.contains("\"sentinels\":[\"null\"]")
+    let set = review("ALTER TABLE users ALTER COLUMN role SET NOT NULL",mut schema,rows,false)?
+    assert set.bad && set.json.contains("null violates NOT NULL")
+    let before = schema_widths("CREATE TABLE users (id int)")?
+    let check = review("ALTER TABLE users ADD COLUMN role text CHECK (id IS NOT NULL)",mut before,rows,false)?
+    assert !check.json.contains("null violates NOT NULL")
+    let fresh = schema_widths("CREATE TABLE users (id int)")?
+    let add = review("ALTER TABLE users ADD COLUMN role text NOT NULL",mut fresh,rows,false)?
+    assert add.bad && add.json.contains("null violates NOT NULL")
+}
+
+test "v280: public is optional on either side of the schema comparison" {
+    for name in ["users","public.users"] {
+        let schema = schema_widths("CREATE TABLE $name (role varchar(32))")?
+        let other = if name == "users" { "public.users" } else { "users" }
+        let r = review("ALTER TABLE $other ALTER role TYPE varchar(8)",mut schema,std.json.Value.Null,false)?
+        assert r.bad && r.json.contains("varchar narrowing VARCHAR(32) -> VARCHAR(8)")
+        let again = review("ALTER TABLE $name ALTER role TYPE varchar(4)",mut schema,std.json.Value.Null,false)?
+        assert again.json.contains("VARCHAR(8) -> VARCHAR(4)")
+    }
+}
+
+test "v280: widening varchar preserves the lock without a rewrite" {
+    for target in ["varchar(32)","varchar(128)","character varying(128)","text","varchar"] {
+        let schema = schema_widths("CREATE TABLE users (role varchar(32))")?
+        let r = review("ALTER TABLE users ALTER role TYPE $target",mut schema,std.json.Value.Null,false)?
+        assert !r.bad && r.json.contains("\"rewrite_risk\":false") && r.json.contains("ACCESS EXCLUSIVE")
+        assert !r.json.contains("possible rewrite")
+    }
+    let mixed = schema_widths("CREATE TABLE users (role varchar(32), id bigint)")?
+    let both = review("ALTER TABLE users ALTER id TYPE int, ALTER role TYPE text",mut mixed,std.json.Value.Null,false)?
+    assert both.bad && both.json.contains("\"rewrite_risk\":true")
+    for target in ["varchar(8)","text USING lower(role)","char(128)"] {
+        let schema = schema_widths("CREATE TABLE users (role varchar(32))")?
+        let r = review("ALTER TABLE users ALTER role TYPE $target",mut schema,std.json.Value.Null,false)?
+        assert r.json.contains("\"rewrite_risk\":true")
+    }
+}
+
+test "v280: cast filter suggests only a confirmed column" {
+    let line = r#"{"sql":"SELECT id FROM orders WHERE status = 'active'","table_rows":5000,"plan":[{"Plan":{"Node Type":"Seq Scan","Relation Name":"orders","Plan Rows":1,"Filter":"((status)::text = 'active'::text)"}}]}"#
+    let schema = schema_widths("CREATE TABLE orders (id int, status varchar(32))")?
+    let r = analyze_text(line,schema,[])?
+    assert r.json.contains(bcloud.clean.quote("CREATE INDEX CONCURRENTLY ON \"orders\" (\"status\");"))
+    assert !r.json.contains("active")
+    for expr in ["(hidden)::text","lower(status)::text","(status)::int"] {
+        assert !analyze_text(line.replace("(status)::text",expr),schema,[])?.json.contains("CREATE INDEX")
+    }
+    assert !analyze_text(line,schema,["status"])?.json.contains("CREATE INDEX")
+}
+
 test "v280: width comparison and lock classes" {
     let schema = schema_widths("CREATE TABLE a (n bigint, p numeric(18,4), s varchar(255))")?
     let rows = document(r#"[{"n":2147483648,"p":123456789.321,"s":"abc"},{"n":-1,"p":"NaN","s":"éé"},{"n":0,"p":null,"s":""}]"#)?

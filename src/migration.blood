@@ -1,14 +1,15 @@
 namespace bcloud.app
 
 // Keep schema names internal. Reports refer to statements by ordinal.
-priv struct Width { family: str = "", size: u64 = 0, scale: u64 = 0 }
+priv struct Width { family: str = "", size: u64 = 0, scale: u64 = 0, variable_text: bool = false }
 
 priv fn width(t: Vec<str>, start: u64) -> Width fails { Failure } {
     let i = start
     if at(t, i) == "character" && at(t, i+1) == "varying" { i += 1 }
     let kind = at(t, i)
     let w = match kind {
-        "text" | "varchar" | "varying" | "character" | "char" => Width { family: "varchar" },
+        "text" | "varchar" | "varying" => Width { family: "varchar", variable_text: true },
+        "character" | "char" => Width { family: "varchar" },
         "numeric" | "decimal" => Width { family: "numeric" },
         "bigint" | "int8" => Width { family: "integer", size: 64 },
         "int" | "integer" | "int4" => Width { family: "integer", size: 32 },
@@ -59,6 +60,12 @@ priv fn relation(t: Vec<str>, mut i: u64) -> str fails { Failure } {
     table
 }
 
+// Use the same key for the initial schema and each successive ALTER.
+priv fn column_key(table: str, col: str) -> str {
+    let name = std.text.strip_prefix(table,"public.") ?? table.clone()
+    "$name.$col"
+}
+
 priv fn schema_widths(source: str) -> Map<str,Width> fails { Failure } {
     let out = Map.new<str,Width>()
     for t in tokens(source,true)? {
@@ -68,7 +75,7 @@ priv fn schema_widths(source: str) -> Map<str,Width> fails { Failure } {
         if at(t,i) != "(" || at(t,t.len()-1) != ")" { fail invalid() }
         for col in clauses(t,i+1,t.len()-1) {
             if col.len() < 2 { fail invalid() }
-            let _ = out.insert("$table.${ident(col,0)}",width(col,1)?)
+            let _ = out.insert(column_key(table,ident(col,0)),width(col,1)?)
         }
     }
     out
@@ -157,12 +164,19 @@ priv fn alter(t: Vec<str>, table: str, mut schema: Map<str,Width>, payload: std.
     let col = ident(t,i)
     i += 1
     if i >= t.len() { fail invalid() }
-    let key = "$table.$col"
-    let old = schema.get(key) ?? schema.get("public.$key") ?? Width {}
-    let required = std.text.join(t," ").contains(" not null") || std.text.join(t," ").contains(" primary key")
+    let key = column_key(table,col)
+    let old = schema.get(key) ?? Width {}
+    let required = false
     let next = old.clone()
     if op == "add" {
         next = width(t,i)?
+        // A NOT NULL inside a CHECK or default expression is not a column constraint.
+        let depth = 0u64
+        for j in i..t.len() {
+            if t[j] == "(" { depth += 1 }
+            if t[j] == ")" && depth > 0 { depth -= 1 }
+            if depth == 0 && ((t[j] == "not" && at(t,j+1) == "null") || (t[j] == "primary" && at(t,j+1) == "key")) { required = true }
+        }
         if required && (!t.contains("default") || std.text.join(t," ").contains("default null")) {
             r.warn("ADD COLUMN NOT NULL without usable default",true)
         }
@@ -171,11 +185,17 @@ priv fn alter(t: Vec<str>, table: str, mut schema: Map<str,Width>, payload: std.
         i += if at(t,i) == "type" { 1 } else { 3 }
         if i >= t.len() { fail invalid() }
         next = width(t,i)?
-        r.rewrite = true
-        r.warn("ALTER COLUMN TYPE possible rewrite",old.family == "" || old.family != next.family || t.contains("using"))
-        if narrower(old,next) { r.warn("${next.family} narrowing ${type_label(old)} -> ${type_label(next)}",true) }
-    } else if required && t.contains("set") { r.warn("SET NOT NULL",true) }
-    else { r.warn("column contract changed",true) }
+        let shrinks = narrower(old,next)
+        // PostgreSQL 9.2+ can relax varchar limits without rewriting existing rows.
+        if !old.variable_text || !next.variable_text || shrinks || t.contains("using") {
+            r.rewrite = true
+            r.warn("ALTER COLUMN TYPE possible rewrite",old.family == "" || old.family != next.family || t.contains("using"))
+        }
+        if shrinks { r.warn("${next.family} narrowing ${type_label(old)} -> ${type_label(next)}",true) }
+    } else if i+3 == t.len() && at(t,i+1) == "not" && at(t,i+2) == "null" && (t[i] == "set" || t[i] == "drop") {
+        required = t[i] == "set"
+        if required { r.warn("SET NOT NULL",true) }
+    } else { r.warn("column contract changed",true) }
     samples(payload,table,col,next,required,mut r)?
     let _ = schema.insert(key,move next)
 }
@@ -226,7 +246,7 @@ pub fn migrate(s: Settings, request: Migration) -> Result_ needs { std.sys.Dns, 
         } catch { _ => fail Failure { code: "catalog", why: "local schema inspection failed" } }
         for c in cols {
             let types = tokens(c.data_type,true)?
-            if !types.is_empty() { let _ = schema.insert("${c.table}.${c.name}",width(types[0],0)?) }
+            if !types.is_empty() { let _ = schema.insert(column_key(c.table,c.name),width(types[0],0)?) }
         }
     }
     review(source,mut schema,payload,dsn != "")?

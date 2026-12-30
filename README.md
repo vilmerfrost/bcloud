@@ -63,11 +63,13 @@ bcloud pg plan-drift --baseline examples/pg/baseline.json --candidate examples/p
 
 **Migrations.** Supply a `CREATE TABLE` schema and a JSON array of row objects, a single row, or rows under a table name. Keys match column names. The report counts sampled values and identifies empty strings, zero, minus one, null, the string `"NaN"` and strings at the new character limit. It compares character counts, signed integer ranges and decimal precision and scale. Samples never appear in the report.
 
+In `--before` and the migration, `users` and `public.users` refer to the same table. `DROP NOT NULL` accepts null samples. `SET NOT NULL` and a new `NOT NULL` column reject them. On PostgreSQL 9.2+, keeping or increasing a known `varchar` limit or changing it to `text` without `USING` leaves `rewrite_risk` false for that change. The `ACCESS EXCLUSIVE` lock still applies.
+
 Read hazards by statement number. The rolling compatibility score is binary. A known or possible contract break scores 0 and exits 1. A score of 100 means no break detected. Check lock and rewrite risks independently. A blocking index build takes a SHARE lock and can block writes even with compatible code. The analyzer estimates worst-case locks and possible rewrites. It does not simulate data, defaults, triggers or all PostgreSQL syntax. Unclassified operations require review. Use `--dsn auto` or another local DSN to compare with the current catalog on loopback or a Unix socket. The catalog query is read-only. No migration statement runs.
 
 **Workloads.** Use semicolon-separated SQL or one JSON object per line. Supply `sql` or `query`, plus optional `call_site`, `duration_ms`, `rows`, `request_id` or `trace_id`, `table_rows` and `plan` (EXPLAIN JSON). Literals become `$?` and literal lists become `IN ($...)`. Identifiers and call sites use stable hashes. Each group reports count, total time, nearest-rank p95 and average rows. Missing metrics count as zero. Three or more calls in one trace flag a possible N+1. Without trace IDs the group count is the fan-out.
 
-For a sequential scan, supply the whole table estimate separately from the rows the plan returns. Under 1,000 relation rows is a small lookup. At most 10% selected on a larger table triggers an index review. A simple equality can produce a quoted `CREATE INDEX CONCURRENTLY` suggestion when the guarded query confirms the names. An optional schema further restricts the suggestion. Check existing indexes before use.
+For a sequential scan, supply the whole table estimate separately from the rows the plan returns. Under 1,000 relation rows is a small lookup. At most 10% selected on a larger table triggers an index review. A simple equality, including a plan filter such as `((status)::text = 'active'::text)`, can produce a quoted `CREATE INDEX CONCURRENTLY` suggestion when the guarded query confirms the names. An optional schema further restricts the suggestion. Check existing indexes before use.
 
 **Plan drift.** Supply EXPLAIN JSON or arrays of `{"name":"lookup","plan":[{"Plan":{...}}]}` objects with unique, matching names. Order may differ. The report compares total cost, child nodes by position, and row estimates. Higher cost, index to sequential scans and hash or merge joins changed to nested loops exit 1. Row deltas alone are informational. A zero baseline cost and positive candidate produce a null ratio. Query names are hashed.
 
@@ -238,7 +240,7 @@ The thirteen tools are `bcloud_env_audit`, `bcloud_env_diff`, `bcloud_pg_explain
 `bcloud_docker_inspect`, `bcloud_bicep_audit`, `bcloud_pg_migrate_check`, `bcloud_pg_analyze`, `bcloud_pg_plan_drift` and `bcloud_verify`. One message has 1 MiB at most.
 
 Pass `a` and `b` to `bcloud_env_diff`. Differences are a successful comparison.
-Use `dsn`, `url_env` or `env_file` with optional `key` on query, explain and schema. Migration takes `file` and optional `before`, `sample_json`, `dsn`. Analyze takes `file` and optional `schema`. Drift requires `baseline` and `candidate`. Verify takes `mode` and optional `target` and boolean `confirm_remote`. Query and explain accept
+Use `dsn`, `url_env` or `env_file` with optional `key` on query, explain and schema. Migration takes `file` and optional `before`, `sample_json`, `dsn`. Analyze takes `file` and optional `schema`. Drift requires `baseline` and `candidate`. Verify requires `mode`. A missing or null `target` uses the mode default. A missing or null `confirm_remote` means `false`. Remote mode requires the boolean `true`. Query and explain accept
 `params` as an ordered array of strings. Omit it or use `null` for no parameters (`[]`).
 Pass one string for `sql` to query. For `bcloud_pg_explain`, pass
 a string or an array of SQL strings and optional `warn_seqscan` (default false).

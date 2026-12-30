@@ -77,6 +77,18 @@ test "mcp: JSON null defaults to no PG parameters" {
     }
 }
 
+test "v280: verify defaults null target and confirmation without authorizing remote" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_verify","arguments":{"mode":"fixture","target":null,"confirm_remote":null}}}"#
+        let s = bcloud.app.Settings {}
+        let ok = handle(s,line) ?? ""
+        assert ok.contains("\"isError\":false") && ok.contains("planned_effects")
+        let remote = handle(s,line.replace("fixture","remote")) ?? ""
+        assert remote.contains("\"isError\":true") && remote.contains("requires --confirm-remote")
+        assert (handle(s,line.replace("remote\":null","remote\":1")) ?? "").contains("confirm_remote must be boolean")
+    }
+}
+
 test "mcp: PG schemas and batch validation" {
     let doc = tools()
     for part in ["dsn", "params", "oneOf", "maxItems", "WITH RECURSIVE", "PGHOST"] { assert doc.contains(part) }
@@ -139,7 +151,7 @@ priv fn call(s: bcloud.app.Settings, name: str, args: std.json.Value) -> bcloud.
         }
         "bcloud_verify" => {
             known_args(args,["mode","target","confirm_remote"])?
-            let confirm = if args.get_view("confirm_remote") is .Some(x) { x.as_bool() ?? fail wrong("confirm_remote must be boolean") } else { false }
+            let confirm = if args.get_view("confirm_remote") is .Some(x) && !x.is_null() { x.as_bool() ?? fail wrong("confirm_remote must be boolean") } else { false }
             bcloud.app.verify(s,required_text(args,"mode")?,text_arg(args,"target")?,confirm)?
         }
         "bcloud_env_audit" => {
