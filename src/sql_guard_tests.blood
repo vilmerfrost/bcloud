@@ -161,6 +161,27 @@ test "sql: JSON containment checks decoded keys separately from values" {
     assert passes(r#"SELECT data @> '{"kind":"min","items":[{"name":"status"}]}'::jsonb FROM t"#)
 }
 
+test "sql: JSON operands refuse truncating casts while keeping safe casts" {
+    for q in [
+        "SELECT id FROM t WHERE data->>'password_status'::varchar(8) LIKE 'a%'",
+        "SELECT id FROM t WHERE data->>'password_status'::varchar(8)::text LIKE 'a%'",
+        "SELECT id FROM t WHERE data->'password_status'::varchar(8) IS NOT NULL",
+        "SELECT id FROM t WHERE data ? 'password_status'::varchar(8)",
+        "SELECT id FROM t WHERE data#>>ARRAY['a','password_status']::varchar(8)[]::text[] = 'x'",
+        "SELECT id FROM t WHERE data ?| ARRAY['password_status']::varchar(8)[]::text[]",
+        "SELECT id FROM t WHERE data ?& ARRAY['password_status']::varchar(8)[]::text[]",
+        "SELECT id FROM t WHERE data->>'secret_count'::char(6) = 'x'",
+    ] {
+        std.test.assert_eq(q, passes(q), false)
+        assert (try explain(q, [])) is .Err(_)
+    }
+    for summary in [true, false] {
+        assert (try bound_plan("SELECT data->>$1::varchar(8) FROM t", [], summary, ["password_status"])) is .Err(_)
+        let _ = bound_plan("SELECT data->>$1::text, data#>>ARRAY['a',$1]::text[], data->0::int FROM t", [], summary, ["status"])?
+    }
+    assert passes("SELECT 'password_status'::varchar(8) FROM t")
+}
+
 test "sql: hostile sizes" {
     let deep: str = "SELECT "
     for _ in 0u64..5000 { deep.push("(") }

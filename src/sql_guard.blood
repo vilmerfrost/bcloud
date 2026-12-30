@@ -19,6 +19,7 @@ const TYPES: [str; 24] = [
     "date", "time", "timestamp", "timestamptz", "interval", "boolean", "uuid", "bool", "json", "jsonb",
 ]
 const JSON_OPERATORS: [str; 9] = ["->", "->>", "#>", "#>>", "?", "?|", "?&", "@>", "<@"]
+const JSON_CAST_TYPES: [str; 10] = ["json", "jsonb", "text", "int", "integer", "int2", "int4", "int8", "smallint", "bigint"]
 const OPERATORS: [str; 18] = ["=", "<>", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "||", "~", "~*", "!~", "!~*", "~~"]
 const EXTRACT_FIELDS: [str; 14] = [
     "year", "month", "day", "hour", "minute", "second", "epoch", "dow", "isodow", "doy", "week", "quarter", "isoyear", "milliseconds",
@@ -451,9 +452,9 @@ priv fn P.json_operand(mut p: P) fails { Refused } {
         }
         p.need_punct("]")?
     } else { p.json_atom()? }
-    // A cast can qualify a literal or path. Only comparisons and another
-    // checked JSON operator may follow it as symbolic operators.
-    while p.eat_punct("::") { p.type_name()? }
+    // A cast can qualify a literal or path, but only non-truncating types are allowed
+    // here so length-bounded casts like ::varchar(8) cannot shorten a checked key name.
+    while p.eat_punct("::") { p.json_cast_type()? }
     if p.kind() == Tok.Op && !bcloud.names.one_of(p.text(), JSON_OPERATORS) &&
         !bcloud.names.one_of(p.text(), ["=", "<>", "!=", "<", ">", "<=", ">=", "~", "~*", "!~", "!~*", "~~"]) {
         fail p.no("a computed JSON operand")
@@ -508,6 +509,16 @@ priv fn P.operator(mut p: P) -> bool fails { Refused } {
     if p.eat("and") || p.eat("or") { return true }
     if p.is_word("not") && (p.peek_word(1, "like") || p.peek_word(1, "ilike") || p.peek_word(1, "between")) { let _ = p.eat("not") }
     p.eat("like") || p.eat("ilike") || p.eat("between") || p.eat("escape")
+}
+
+priv fn P.json_cast_type(mut p: P) fails { Refused } {
+    if p.kind() != Tok.Word || !bcloud.names.one_of(p.text(), JSON_CAST_TYPES) {
+        fail p.no("a JSON operand cast that is not on the allowlist")
+    }
+    p.put(p.text().to_owned())
+    p.next()
+    p.array_suffix()?
+    if p.is_punct("(") || p.is_punct(".") { fail p.no("a JSON operand cast that is not on the allowlist") }
 }
 
 priv fn P.type_name(mut p: P) fails { Refused } {
