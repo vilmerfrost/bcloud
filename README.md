@@ -178,6 +178,8 @@ The command reads explicit entries only. It does not expand variables, follow `e
 
 ### Audit Bicep
 
+The Bicep audit resolves simple top-level `var` and `param` default indirections (including chained `var` bindings and `var` objects or lists referenced from a `resource`), scopes resource security rules strictly to `resource` blocks (ignoring non-resource `var`, `param`, `output`, `type`, `module` and `metadata` object literals while still reporting hardcoded secrets everywhere), and emits a high-severity `bicep-syntax` finding on malformed Bicep files (unbalanced delimiters, unterminated strings or block comments, unclosed interpolations, truncated declarations or unexpected top-level syntax) instead of exiting 0 cleanly.
+
 The Bicep audit pairs each setting with its name across `slotSetting`. A name ending in `Uri`, `Url` or `Name` alone
 does not identify a credential. Literal credentials in `@secure()` outputs still count.
 The walk skips `node_modules`, `.git`, `.blood`, `vendor`, `dist`, `build`, `.venv`, `venv`, `target`, `__pycache__`,
@@ -260,10 +262,10 @@ Tool errors name invalid parameters. A withheld result sets `isError` to true.
 - **Schema goes by name.** `pg schema` marks sensitive names. It does not follow views; `pg query` does.
 - **No TLS.** On an allowed remote host the rows cross the network in the open. Use a tunnel to this machine instead.
 - **A socket may be a tunnel.** `bcloud` cannot see where a local port or socket that somebody forwarded leads.
-- **Bicep is read, not compiled.** Values that come from modules, parameter files or expressions are not followed. Inside `${...}`
+- **Bicep is read, not compiled.** Values that come from modules, parameter files or complex expressions are not followed (simple top-level `var` and `param` default bindings and referenced `var` objects/lists are resolved). Inside `${...}`
   it looks for `listKeys()` and its like in outputs, and for secrets written there. `open-to-internet` needs `access: 'Allow'`
-  and `direction: 'Inbound'` as plain texts next to `sourceAddressPrefix` or `sourceAddressPrefixes`: a rule that takes one of them
-  from a parameter is not reported.
+  and `direction: 'Inbound'` (literals or resolved `var`/`param` defaults) next to `sourceAddressPrefix` or `sourceAddressPrefixes`: a rule that takes one of them
+  from an unbound parameter is not reported.
 - **An `.env` value ends with its line,** unless a quote is open. A backslash at the end belongs to the value, as in
   `WINDIR=C:\demo\`, and does not join the next line to it.
 - **Pre-alpha cryptography.** SCRAM uses Blood's unaudited `std.crypto`. The test suite runs on macOS arm64 and Linux x86_64.

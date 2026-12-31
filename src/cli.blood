@@ -52,7 +52,7 @@ const OTHER: str = r#"  bcloud env diff <a> <b>          keys missing from or ex
   bcloud docker ps [--all]         containers of the local daemon
   bcloud docker logs <container>   the end of a log, redacted   --tail N (default 200)
   bcloud docker inspect <container> mounts, ports, user, privileges and environment key names
-  bcloud bicep audit [dir]         secrets, public access and TLS, resources and reasons for skipped paths
+  bcloud bicep audit [dir]         secrets, public access, TLS, syntax diagnostics, resources and skipped paths
   bcloud verify --mode fixture     run deterministic built-in checks offline
   bcloud verify --mode dry-run [--target DSN|sql:FILE|env:FILE|bicep:DIR]   plan without connecting
   bcloud verify --mode remote --confirm-remote [--target DSN]   read-only PostgreSQL probe and rollback

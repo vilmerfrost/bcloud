@@ -23,11 +23,12 @@ const SKIP: [str; 13] = ["node_modules", ".git", ".blood", "vendor", "dist", "bu
 priv enum T { Name, Text, Punct, Newline }
 /// `fixed`: a text without `${...}`. What stands in the `${...}` of any other text is `inner[from..to]`.
 priv struct Tok { kind: T, text: str, line: u64, fixed: bool, from: u64 = 0, to: u64 = 0 }
+priv struct SyntaxErr { line: u64, why: str }
 /// `inner` holds the tokens of all `${...}`, at any depth, and between them the literal pieces of the texts around them.
-priv struct Lexed { toks: Vec<Tok>, inner: Vec<Tok> }
+priv struct Lexed { toks: Vec<Tok>, inner: Vec<Tok>, syntax_err: Option<SyntaxErr> = .None }
 
 /// A text that is still being read. `whole` leaves out every `${...}`, `piece` begins anew after each one.
-priv struct Open { line: u64, triple: bool, dollars: u64, fixed: bool, whole: std.bytes.Bytes, piece: std.bytes.Bytes, from: u64, braces: u64 }
+priv struct Open { line: u64, triple: bool, dollars: u64, fixed: bool, whole: std.bytes.Bytes, piece: std.bytes.Bytes, from: u64, braces: u64, delim_base: u64 }
 
 priv fn at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
 priv fn name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
@@ -37,6 +38,22 @@ priv fn dollars_at(s: str, i: u64) -> u64 {
     let n: u64 = 0
     while at(s, i + n) == '$' { n += 1 }
     n
+}
+
+priv fn Lexed.note_err(mut x: Lexed, line: u64, why: str) {
+    if x.syntax_err is .None { x.syntax_err = .Some(SyntaxErr { line, why: why.clone() }) }
+}
+
+priv fn matches_delim(open: u8, close: u8) -> bool {
+    (open == '{' && close == '}') || (open == '[' && close == ']') || (open == '(' && close == ')')
+}
+
+priv fn unclosed_msg(open: u8) -> str {
+    if open == '{' { "unclosed '{'" } else if open == '[' { "unclosed '['" } else { "unclosed '('" }
+}
+
+priv fn unmatched_msg(close: u8) -> str {
+    if close == '}' { "unmatched '}'" } else if close == ']' { "unmatched ']'" } else { "unmatched ')'" }
 }
 
 /// Files a token where it belongs: in the statement, or in the `${...}` that is open.
@@ -57,12 +74,13 @@ priv fn Lexed.close(mut x: Lexed, mut open: Vec<Open>) {
 }
 
 /// Reads one step of the innermost text, and tells where the next one begins. `quoted` ends with the text or at a `${`.
-priv fn Lexed.read_text(mut x: Lexed, mut open: Vec<Open>, s: str, i: u64, mut line: u64, mut quoted: bool) -> u64 {
+priv fn Lexed.read_text(mut x: Lexed, mut open: Vec<Open>, delim_len: u64, s: str, i: u64, mut line: u64, mut quoted: bool) -> u64 {
     let top = open.len() - 1
     let b = s.byte(i)
     let triple = open[top].triple
     // A text in single quotes ends with its line at the latest.
     if (triple && triple_at(s, i)) || (!triple && (b == '\'' || b == '\n')) {
+        if !triple && b == '\n' { x.note_err(open[top].line, "unterminated string") }
         x.close(mut open)
         quoted = false
         return if triple { i + 3 } else if b == '\n' { i } else { i + 1 }
@@ -73,6 +91,7 @@ priv fn Lexed.read_text(mut x: Lexed, mut open: Vec<Open>, s: str, i: u64, mut l
         if run >= dollars && at(s, i + run) == '{' {
             for _ in dollars..run { open[top].whole.push_byte('$'); open[top].piece.push_byte('$') }
             open[top].fixed = false
+            open[top].delim_base = delim_len
             x.cut(mut open[top])
             quoted = false
             return i + run + 1
@@ -88,30 +107,44 @@ priv fn Lexed.read_text(mut x: Lexed, mut open: Vec<Open>, s: str, i: u64, mut l
     if escaped { i + 2 } else { i + 1 }
 }
 
+priv fn Lexed.track_close_delim(mut x: Lexed, mut delims: Vec<(u8, u64)>, base: u64, b: u8, line: u64) {
+    if delims.len() <= base { x.note_err(line, unmatched_msg(b)); return }
+    let top = delims[delims.len() - 1]
+    if matches_delim(top.0, b) { let _ = delims.pop() catch { NotFound { .. } => return } }
+    else { x.note_err(line, "mismatched closing delimiter") }
+}
+
 priv fn lex(s: str) -> Lexed {
     let out = Lexed { toks: [], inner: [] }
     // The texts that are open around `i`, and whether `i` stands in the letters of the last one or in its `${...}`.
     let open: Vec<Open> = []
+    let delims: Vec<(u8, u64)> = []
     let quoted = false
-    let i: u64 = 0
+    let i: u64 = if s.len() >= 3 && s.byte(0) == 0xEF && s.byte(1) == 0xBB && s.byte(2) == 0xBF { 3 } else { 0 }
     let line: u64 = 1
     while i < s.len() {
-        if quoted { i = out.read_text(mut open, s, i, mut line, mut quoted); continue }
+        if quoted { i = out.read_text(mut open, delims.len(), s, i, mut line, mut quoted); continue }
         let b = s.byte(i)
         let nested = open.len() > 0
         if b == '\n' { out.add(nested, Tok { kind: .Newline, text: "", line, fixed: true }); line += 1; i += 1; continue }
         if b <= ' ' { i += 1; continue }
         if b == '/' && at(s, i + 1) == '/' { while i < s.len() && s.byte(i) != '\n' { i += 1 }; continue }
         if b == '/' && at(s, i + 1) == '*' {
+            let start = line
             i += 2
-            while i < s.len() && !(s.byte(i) == '*' && at(s, i + 1) == '/') { if s.byte(i) == '\n' { line += 1 }; i += 1 }
-            i = std.num.min(i + 2, s.len())
+            let closed = false
+            while i < s.len() {
+                if s.byte(i) == '*' && at(s, i + 1) == '/' { i += 2; closed = true; break }
+                if s.byte(i) == '\n' { line += 1 }
+                i += 1
+            }
+            if !closed { out.note_err(start, "unterminated block comment") }
             continue
         }
         let dollars = dollars_at(s, i)
         let triple = triple_at(s, i + dollars)
         if triple || b == '\'' {
-            open.push(Open { line, triple, dollars: if triple { dollars } else { 1 }, fixed: true, whole: std.bytes.Bytes.new(), piece: std.bytes.Bytes.new(), from: out.inner.len(), braces: 0 })
+            open.push(Open { line, triple, dollars: if triple { dollars } else { 1 }, fixed: true, whole: std.bytes.Bytes.new(), piece: std.bytes.Bytes.new(), from: out.inner.len(), braces: 0, delim_base: delims.len() })
             quoted = true
             i += if triple { dollars + 3 } else { 1 }
             continue
@@ -123,16 +156,40 @@ priv fn lex(s: str) -> Lexed {
             out.add(nested, Tok { kind: .Name, text: s[from..i].clone(), line, fixed: true })
             continue
         }
-        if nested && (b == '{' || b == '}') {
-            let top = open.len() - 1
-            if b == '{' { open[top].braces += 1 }
-            else if open[top].braces > 0 { open[top].braces -= 1 }
-            else { quoted = true; i += 1; continue }
+        if nested && b == '}' && open[open.len() - 1].braces == 0 {
+            let base = open[open.len() - 1].delim_base
+            if delims.len() > base {
+                out.note_err(line, "mismatched closing delimiter")
+                while delims.len() > base { let _ = delims.pop() catch { NotFound { .. } => break } }
+            }
+            quoted = true
+            i += 1
+            continue
+        }
+        if b == '{' || b == '[' || b == '(' {
+            if nested && b == '{' { open[open.len() - 1].braces += 1 }
+            delims.push((b, line))
+        } else if b == '}' || b == ']' || b == ')' {
+            if nested && b == '}' && open[open.len() - 1].braces > 0 { open[open.len() - 1].braces -= 1 }
+            let base = if nested { open[open.len() - 1].delim_base } else { 0 }
+            out.track_close_delim(mut delims, base, b, line)
+        } else if b == '"' {
+            out.note_err(line, "unexpected double quote")
         }
         if b < 128 { out.add(nested, Tok { kind: .Punct, text: s[i..i + 1].clone(), line, fixed: true }) }
+        else { out.note_err(line, "unexpected character") }
         i += 1
     }
+    if open.len() > 0 {
+        let top = open[open.len() - 1]
+        if quoted { out.note_err(top.line, if top.triple { "unterminated multiline string" } else { "unterminated string" }) }
+        else { out.note_err(top.line, "unclosed interpolation") }
+    }
     while open.len() > 0 { out.close(mut open) }
+    if delims.len() > 0 {
+        let d = delims[delims.len() - 1]
+        out.note_err(d.1, unclosed_msg(d.0))
+    }
     for _ in 0u64..6 { out.toks.push(Tok { kind: .Newline, text: "", line, fixed: true }) }
     out
 }
@@ -246,12 +303,255 @@ priv fn judge(name: str, value: str, quoted: bool) -> Option<(str, Severity)> {
     .None
 }
 
+/// Whether a token ends a standalone property value expression.
+priv fn is_value_end(t: Tok) -> bool { t.kind == T.Newline || is(t, .Punct, ",") || is(t, .Punct, "}") }
+
+priv enum Binding {
+    Scalar { text: str, quoted: bool },
+    Alias { target: str },
+    Obj { from: u64, to: u64 },
+    List { from: u64, to: u64 },
+}
+
+priv fn find_eq_in(toks: Vec<Tok>, from: u64, end: u64) -> Option<u64> {
+    let k = from
+    let d: u64 = 0
+    while k < end {
+        let t = toks[k]
+        if t.kind == T.Punct {
+            if t.text == "{" || t.text == "[" || t.text == "(" { d += 1 }
+            else if (t.text == "}" || t.text == "]" || t.text == ")") && d > 0 { d -= 1 }
+            else if d == 0 && t.text == "=" { return .Some(k) }
+        }
+        k += 1
+    }
+    .None
+}
+
+priv fn match_bracket(toks: Vec<Tok>, from: u64, open: str, close: str) -> u64 {
+    let k = from
+    let d: u64 = 0
+    while k + 5 < toks.len() {
+        if is(toks[k], .Punct, open) { d += 1 }
+        else if is(toks[k], .Punct, close) {
+            d -= 1
+            if d == 0 { return k }
+        }
+        k += 1
+    }
+    from
+}
+
+/// Collect top-level `var` and `param` default bindings for cycle-safe indirection resolution.
+priv fn collect_bindings(toks: Vec<Tok>) -> std.Map<str, Binding> {
+    let map = std.Map.new<str, Binding>()
+    let real_len = if toks.len() >= 6 { toks.len() - 6 } else { 0 }
+    let i: u64 = 0
+    while i < real_len {
+        if toks[i].kind == T.Newline { i += 1; continue }
+        let end = statement_end(toks, i)
+        let next = end + 1
+        if (is(toks[i], .Name, "var") || is(toks[i], .Name, "param")) && i + 1 < end && toks[i + 1].kind == T.Name {
+            let name = toks[i + 1].text.clone()
+            if find_eq_in(toks, i + 2, end) is .Some(eq) {
+                let v_idx = skip_lines(toks, eq + 1)
+                if v_idx > end { next = statement_end(toks, v_idx) + 1 }
+                if v_idx < real_len {
+                    let v = toks[v_idx]
+                    if v.kind == T.Text && v.fixed && toks[v_idx + 1].kind == T.Newline {
+                        map.insert(move name, Binding.Scalar { text: v.text.clone(), quoted: true })
+                    } else if v.kind == T.Name && toks[v_idx + 1].kind == T.Newline {
+                        let small = bcloud.names.lower(v.text)
+                        if small == "true" || small == "false" {
+                            map.insert(move name, Binding.Scalar { text: v.text.clone(), quoted: false })
+                        } else {
+                            map.insert(move name, Binding.Alias { target: v.text.clone() })
+                        }
+                    } else if is(v, .Punct, "{") {
+                        let close = match_bracket(toks, v_idx, "{", "}")
+                        if close > v_idx && toks[close + 1].kind == T.Newline {
+                            map.insert(move name, Binding.Obj { from: v_idx, to: close + 1 })
+                        }
+                    } else if is(v, .Punct, "[") {
+                        let close = match_bracket(toks, v_idx, "[", "]")
+                        if close > v_idx && toks[close + 1].kind == T.Newline {
+                            map.insert(move name, Binding.List { from: v_idx, to: close + 1 })
+                        }
+                    }
+                }
+            }
+        }
+        i = next
+    }
+    map
+}
+
+priv fn resolve_binding(bindings: std.Map<str, Binding>, name: str) -> Option<Binding> {
+    let cur = name.clone()
+    for _ in 0u64..8 {
+        let .Some(b) = bindings.lookup(cur) else { return .None }
+        match b {
+            Binding.Alias { target } => { cur = target }
+            other => return .Some(other),
+        }
+    }
+    .None
+}
+
+priv fn resolve_scalar_name(bindings: std.Map<str, Binding>, name: str) -> Option<(str, bool)> {
+    let small = bcloud.names.lower(name)
+    if small == "true" || small == "false" { return .Some((name.clone(), false)) }
+    if resolve_binding(bindings, name) is .Some(Binding.Scalar { text, quoted }) { return .Some((text, quoted)) }
+    .None
+}
+
+priv fn resolve_member(toks: Vec<Tok>, bindings: std.Map<str, Binding>, obj_name: str, field_name: str) -> Option<(str, bool)> {
+    let .Some(Binding.Obj { from, to }) = resolve_binding(bindings, obj_name) else { return .None }
+    let k = from + 1
+    let d: u64 = 0
+    while k + 3 < to {
+        let t = toks[k]
+        if t.kind == T.Punct {
+            if t.text == "{" || t.text == "[" || t.text == "(" { d += 1; k += 1; continue }
+            if (t.text == "}" || t.text == "]" || t.text == ")") && d > 0 { d -= 1; k += 1; continue }
+        }
+        if d == 0 && (t.kind == T.Name || t.kind == T.Text) && t.text == field_name && is(toks[k + 1], .Punct, ":") {
+            let v = toks[k + 2]
+            if v.kind == T.Text && v.fixed && is_value_end(toks[k + 3]) { return .Some((v.text.clone(), true)) }
+            if v.kind == T.Name && is_value_end(toks[k + 3]) { return resolve_scalar_name(bindings, v.text) }
+        }
+        k += 1
+    }
+    .None
+}
+
+/// Resolves a direct literal, scalar `var`/`param` reference, or `obj.field` access at `val_i`.
+priv fn resolve_scalar_at(toks: Vec<Tok>, bindings: std.Map<str, Binding>, val_i: u64) -> Option<(str, bool)> {
+    let v = toks[val_i]
+    if v.kind == T.Text && v.fixed && !is(toks[val_i + 1], .Punct, "?") { return .Some((v.text.clone(), true)) }
+    if v.kind == T.Name && is_value_end(toks[val_i + 1]) { return resolve_scalar_name(bindings, v.text) }
+    if v.kind == T.Name && is(toks[val_i + 1], .Punct, ".") && toks[val_i + 2].kind == T.Name && is_value_end(toks[val_i + 3]) {
+        return resolve_member(toks, bindings, v.text, toks[val_i + 2].text)
+    }
+    .None
+}
+
+const TOP_KEYWORDS: [str; 16] = [
+    "targetScope", "metadata", "param", "var", "type", "func", "resource",
+    "module", "output", "import", "extension", "provider", "using", "extends", "assert", "test",
+]
+
+priv fn starts_decl(toks: Vec<Tok>, j: u64) -> bool {
+    if is(toks[j], .Punct, "@") { return true }
+    if toks[j].kind != T.Name { return false }
+    if toks[j].text == "targetScope" { return is(toks[j + 1], .Punct, "=") }
+    bcloud.names.one_of(toks[j].text, TOP_KEYWORDS) && (toks[j + 1].kind == T.Name || toks[j + 1].kind == T.Text)
+}
+
+priv fn ends_with_continuation(toks: Vec<Tok>, start: u64, end: u64) -> bool {
+    if end <= start { return false }
+    let last = toks[end - 1]
+    if is(last, .Punct, "=") || is(last, .Punct, "?") || is(last, .Punct, ":") || is(last, .Punct, "|") || is(last, .Punct, "&") || is(last, .Punct, "+") { return true }
+    end >= start + 2 && is(toks[end - 2], .Punct, "=") && is(last, .Punct, ">")
+}
+
+priv fn check_top_level_syntax(toks: Vec<Tok>) -> Option<SyntaxErr> {
+    let real_len = if toks.len() >= 6 { toks.len() - 6 } else { 0 }
+    let i: u64 = 0
+    let prev_continues = false
+    let saw_stmt = false
+    while i < real_len {
+        if toks[i].kind == T.Newline { i += 1; continue }
+        let t = toks[i]
+        let end = statement_end(toks, i)
+        if is(t, .Punct, "@") {
+            if i + 1 >= real_len || toks[i + 1].kind != T.Name { return .Some(SyntaxErr { line: t.line, why: "unexpected top-level syntax" }) }
+            prev_continues = false
+            i = end + 1
+            continue
+        }
+        if is(t, .Punct, "#") && is(toks[i + 1], .Name, "disable") {
+            prev_continues = false
+            i = end + 1
+            continue
+        }
+        if prev_continues || (saw_stmt && (is(t, .Punct, "?") || is(t, .Punct, ":") || is(t, .Punct, "|") || (is(t, .Punct, "&") && is(toks[i + 1], .Punct, "&")))) {
+            prev_continues = ends_with_continuation(toks, i, end)
+            i = end + 1
+            continue
+        }
+        if t.kind != T.Name || !bcloud.names.one_of(t.text, TOP_KEYWORDS) {
+            return .Some(SyntaxErr { line: t.line, why: "unexpected top-level syntax" })
+        }
+        saw_stmt = true
+        if bcloud.names.one_of(t.text, ["var", "output", "type", "metadata", "assert"]) {
+            if i + 1 >= end || toks[i + 1].kind != T.Name { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            let .Some(eq) = find_eq_in(toks, i + 2, end) else { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            let after = skip_lines(toks, eq + 1)
+            if after >= real_len || starts_decl(toks, after) { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+        } else if bcloud.names.one_of(t.text, ["resource", "module", "test"]) {
+            if i + 2 >= end || toks[i + 1].kind != T.Name || toks[i + 2].kind != T.Text { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            let .Some(eq) = find_eq_in(toks, i + 3, end) else { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            let after = skip_lines(toks, eq + 1)
+            if after >= real_len || starts_decl(toks, after) { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+        } else if t.text == "param" {
+            if i + 2 >= end || toks[i + 1].kind != T.Name { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            if find_eq_in(toks, i + 2, end) is .Some(eq) {
+                let after = skip_lines(toks, eq + 1)
+                if after >= real_len || starts_decl(toks, after) { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            }
+        } else if t.text == "targetScope" {
+            if i + 1 >= end || !is(toks[i + 1], .Punct, "=") { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            let after = skip_lines(toks, i + 2)
+            if after >= real_len || starts_decl(toks, after) { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+        } else if t.text == "func" {
+            if i + 2 >= end || toks[i + 1].kind != T.Name || !is(toks[i + 2], .Punct, "(") { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+        } else if i + 1 >= end {
+            return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+        }
+        prev_continues = ends_with_continuation(toks, i, end)
+        i = end + 1
+    }
+    .None
+}
+
 /// Whether a security rule with this source lets in everybody.
 priv fn is_everywhere(source: str) -> bool { bcloud.names.one_of(bcloud.names.lower(source.trim()), ["*", "0.0.0.0/0", "internet", "any"]) }
 
-/// Whether the value at `i`, one text or a list of them, names everybody. `end` is past a list that was read.
-priv fn holds_everywhere(toks: Vec<Tok>, i: u64, mut end: u64) -> bool {
+priv fn list_holds_everywhere(toks: Vec<Tok>, bindings: std.Map<str, Binding>, from: u64, to: u64) -> bool {
+    let hit = false
+    let depth: u64 = 0
+    let k = from
+    while k < to {
+        let t = toks[k]
+        k += 1
+        if is(t, .Punct, "[") { depth += 1 }
+        else if is(t, .Punct, "]") { depth -= 1; if depth == 0 { break } }
+        else if depth == 1 && t.kind == T.Text && t.fixed && is_everywhere(t.text) { hit = true }
+        else if depth == 1 && t.kind == T.Name && (k >= to || toks[k].kind == T.Newline || is(toks[k], .Punct, ",") || is(toks[k], .Punct, "]")) {
+            if resolve_scalar_name(bindings, t.text) is .Some(val) && val.1 && is_everywhere(val.0) { hit = true }
+        }
+    }
+    hit
+}
+
+/// Whether the value at `i`, one text, a bound var/param or a list of them, names everybody. `end` is past a list that was read.
+priv fn holds_everywhere(toks: Vec<Tok>, bindings: std.Map<str, Binding>, i: u64, mut end: u64) -> bool {
     if toks[i].kind == T.Text { return toks[i].fixed && is_everywhere(toks[i].text) }
+    if toks[i].kind == T.Name && is_value_end(toks[i + 1]) {
+        if resolve_binding(bindings, toks[i].text) is .Some(b) {
+            return match b {
+                Binding.Scalar { text, quoted } => quoted && is_everywhere(text),
+                Binding.List { from, to } => list_holds_everywhere(toks, bindings, from, to),
+                _ => false,
+            }
+        }
+        return false
+    }
+    if toks[i].kind == T.Name && is(toks[i + 1], .Punct, ".") && toks[i + 2].kind == T.Name && is_value_end(toks[i + 3]) {
+        if resolve_member(toks, bindings, toks[i].text, toks[i + 2].text) is .Some(val) { return val.1 && is_everywhere(val.0) }
+        return false
+    }
     if !is(toks[i], .Punct, "[") { return false }
     let hit = false
     let depth: u64 = 0
@@ -259,8 +559,12 @@ priv fn holds_everywhere(toks: Vec<Tok>, i: u64, mut end: u64) -> bool {
     while end < toks.len() {
         let t = toks[end]
         end += 1
-        if is(t, .Punct, "[") { depth += 1 } else if is(t, .Punct, "]") { depth -= 1; if depth == 0 { break } }
+        if is(t, .Punct, "[") { depth += 1 }
+        else if is(t, .Punct, "]") { depth -= 1; if depth == 0 { break } }
         else if depth == 1 && t.kind == T.Text && t.fixed && is_everywhere(t.text) { hit = true }
+        else if depth == 1 && t.kind == T.Name && (toks[end].kind == T.Newline || is(toks[end], .Punct, ",") || is(toks[end], .Punct, "]")) {
+            if resolve_scalar_name(bindings, t.text) is .Some(val) && val.1 && is_everywhere(val.0) { hit = true }
+        }
     }
     hit
 }
@@ -281,12 +585,19 @@ priv fn statement_end(toks: Vec<Tok>, i: u64) -> u64 {
 }
 
 /// The `{...}` around a property. A security rule tells its source, `access` and `direction` in any order, so `open`
-/// waits here until the block ends: only a rule that allows traffic in opens anything.
-priv struct Block { allow: bool = false, inbound: bool = false, open: Vec<Finding> = [] }
+/// waits here until the block ends: only a rule inside a resource that allows traffic in opens anything.
+priv struct Block { in_resource: bool = false, allow: bool = false, inbound: bool = false, open: Vec<Finding> = [] }
 
 priv fn close_block(mut blocks: Vec<Block>, mut out: Report) {
     let b = blocks.pop() catch { NotFound { .. } => return }
-    if b.allow && b.inbound { for f in b.open { out.findings.push(f.clone()) } }
+    if b.in_resource && b.allow && b.inbound { for f in b.open { out.findings.push(f.clone()) } }
+}
+
+priv struct OpenResource { depth: u64, kind: str, line: u64, symbol: str, existing: bool, seen: Vec<str> }
+priv struct PendingResource { depth: u64, kind: str, line: u64, symbol: str, existing: bool, saw_eq: bool }
+
+priv fn in_active_resource(stack: Vec<OpenResource>) -> bool {
+    stack.len() > 0 && !stack[stack.len() - 1].existing
 }
 
 /// Settings that have to stand in a resource of this kind, and the rule when they do not.
@@ -305,35 +616,144 @@ priv fn skip_lines(toks: Vec<Tok>, from: u64) -> u64 {
     i
 }
 
+priv fn eval_resource_prop(
+    file: str, toks: Vec<Tok>, bindings: std.Map<str, Binding>, i: u64,
+    mut blocks: Vec<Block>, mut sources_end: u64, mut seen: Vec<str>, mut out: Report, rec_depth: u64
+) {
+    let t = toks[i]
+    let small = bcloud.names.lower(t.text)
+    seen.push(small.clone())
+    let v = toks[i + 2]
+    let name = if bcloud.env.is_key_name(t.text) { t.text.clone() } else { "(unusual name)" }
+    let resolved = resolve_scalar_at(toks, bindings, i + 2)
+    if blocks.len() > 0 {
+        let block = blocks.len() - 1
+        if resolved is .Some(val) && val.1 {
+            if small == "access" { blocks[block].allow = bcloud.names.lower(val.0) == "allow" }
+            if small == "direction" { blocks[block].inbound = bcloud.names.lower(val.0) == "inbound" }
+        }
+        if (small == "sourceaddressprefix" || small == "sourceaddressprefixes") && i >= sources_end && holds_everywhere(toks, bindings, i + 2, mut sources_end) {
+            blocks[block].open.push(Finding { rule: "open-to-internet", severity: .High, file: file.clone(), line: t.line, name: name.clone() })
+        }
+    }
+    if resolved is .Some(val) {
+        if judge(t.text, val.0, val.1) is .Some(hit) {
+            out.findings.push(Finding { rule: hit.0.clone(), severity: hit.1, file: file.clone(), line: t.line, name: name.clone() })
+        }
+    }
+    if rec_depth < 8 && v.kind == T.Name && is_value_end(toks[i + 3]) {
+        if resolve_binding(bindings, v.text) is .Some(b) {
+            match b {
+                Binding.Obj { from, to } => scan_resource_slice(file, toks, bindings, from, to, mut seen, mut out, rec_depth + 1),
+                Binding.List { from, to } => scan_resource_slice(file, toks, bindings, from, to, mut seen, mut out, rec_depth + 1),
+                _ => (),
+            }
+        }
+    }
+}
+
+/// Evaluates a `var` object or list referenced from inside a `resource` block.
+priv fn scan_resource_slice(
+    file: str, toks: Vec<Tok>, bindings: std.Map<str, Binding>, from: u64, to: u64,
+    mut seen: Vec<str>, mut out: Report, rec_depth: u64
+) {
+    let blocks: Vec<Block> = []
+    let sources_end: u64 = 0
+    let k = from
+    while k < to && k + 5 < toks.len() {
+        let t = toks[k]
+        if is(t, .Punct, "{") { blocks.push(Block { in_resource: true }); k += 1; continue }
+        if is(t, .Punct, "}") { close_block(mut blocks, mut out); k += 1; continue }
+        if (t.kind == T.Name || t.kind == T.Text) && is(toks[k + 1], .Punct, ":") {
+            eval_resource_prop(file, toks, bindings, k, mut blocks, mut sources_end, mut seen, mut out, rec_depth)
+            let v = toks[k + 2]
+            if v.kind == T.Name && is(toks[k + 3], .Punct, ".") && toks[k + 4].kind == T.Name && is_value_end(toks[k + 5]) { k += 5; continue }
+            if !(v.kind == T.Punct) && v.kind != T.Newline { k += 3; continue }
+            k += 2
+            continue
+        }
+        k += 1
+    }
+    while blocks.len() > 0 { close_block(mut blocks, mut out) }
+}
+
+priv fn check_prop_secret(file: str, all_: Lexed, bindings: std.Map<str, Binding>, i: u64, name: str, mut out: Report) {
+    let toks = all_.toks
+    let t = toks[i]
+    let v = toks[i + 2]
+    let more = is(toks[i + 3], .Punct, "?")
+    let secret = bcloud.names.is_sensitive(t.text, []) && !is_about(t.text)
+    let label = if bcloud.names.lower(t.text) == "value" { secret_label(toks, i) } else { "" }
+    let field = if label == "" { t.text } else { label }
+    if v.kind == T.Text && v.fixed && !more {
+        if !is_setting(v.text, field, false) && (secret || label != "" || is_secret_text(v.text)) {
+            out.findings.push(Finding { rule: "hardcoded-secret", severity: .High, file: file.clone(), line: v.line, name: name.clone() })
+        }
+    } else if v.kind == T.Name && (secret || label != "") {
+        if resolve_scalar_at(toks, bindings, i + 2) is .Some(val) && val.1 && !is_setting(val.0, field, false) {
+            out.findings.push(Finding { rule: "hardcoded-secret", severity: .High, file: file.clone(), line: v.line, name: name.clone() })
+        }
+    }
+    if embeds_secret(all_, v) { out.findings.push(Finding { rule: "hardcoded-secret", severity: .High, file: file.clone(), line: v.line, name: name.clone() }) }
+}
+
 /// Reads one file into the report.
 pub fn scan_text(file: str, s: str, mut out: Report) {
     let all_ = lex(s)
     let toks = all_.toks
+    if all_.syntax_err is .Some(err) {
+        out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: err.line, name: err.why.clone() })
+    } else if check_top_level_syntax(toks) is .Some(err) {
+        out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: err.line, name: err.why })
+    }
+    let bindings = collect_bindings(toks)
     let blocks: Vec<Block> = []
     // Up to here an output or a list of sources is read already. What begins before is not read to its end again.
     let output_end: u64 = 0
     let sources_end: u64 = 0
     let secure = false
-    // The resource whose body is open, with the brace depth it began at and the property names in it.
-    let open: Option<(u64, str, u64, str)> = .None
+    let res_stack: Vec<OpenResource> = []
+    let pending: Option<PendingResource> = .None
     let depth: u64 = 0
-    let seen: Vec<str> = []
+    let paren_depth: u64 = 0
     let i: u64 = 0
     while i + 5 < toks.len() {
         let t = toks[i]
         let fresh = i == 0 || toks[i - 1].kind == T.Newline
-        if is(t, .Punct, "{") { depth += 1; blocks.push(Block {}) }
+        if is(t, .Punct, "(") { paren_depth += 1 }
+        if is(t, .Punct, ")") { paren_depth = if paren_depth > 0 { paren_depth - 1 } else { 0 } }
+        if pending is .Some(p) {
+            if is(t, .Punct, "=") && depth == p.depth && paren_depth == 0 {
+                pending = .Some(PendingResource { depth: p.depth, kind: p.kind.clone(), line: p.line, symbol: p.symbol.clone(), existing: p.existing, saw_eq: true })
+            } else if fresh && depth == p.depth && t.kind == T.Name && bcloud.names.one_of(t.text, TOP_KEYWORDS) && t.text != "resource" {
+                pending = .None
+            }
+        }
+        if is(t, .Punct, "{") {
+            if pending is .Some(p) && p.saw_eq && depth == p.depth && paren_depth == 0 {
+                res_stack.push(OpenResource { depth, kind: p.kind.clone(), line: p.line, symbol: p.symbol.clone(), existing: p.existing, seen: [] })
+                pending = .None
+            }
+            depth += 1
+            blocks.push(Block { in_resource: in_active_resource(res_stack) })
+        }
         if is(t, .Punct, "}") {
             depth = if depth > 0 { depth - 1 } else { 0 }
             close_block(mut blocks, mut out)
-            if open is .Some(o) && o.0 == depth {
-                for want in expected(o.1) { if !seen.contains(want.0) { out.findings.push(Finding { rule: want.1.clone(), severity: .Low, file: file.clone(), line: o.2, name: o.3.clone() }) } }
-                open = .None
+            if res_stack.len() > 0 && res_stack[res_stack.len() - 1].depth == depth {
+                let o = res_stack.pop() catch { NotFound { .. } => { i += 1; continue } }
+                if !o.existing {
+                    for want in expected(o.kind) {
+                        if !o.seen.contains(want.0) {
+                            out.findings.push(Finding { rule: want.1.clone(), severity: .Low, file: file.clone(), line: o.line, name: o.symbol.clone() })
+                        }
+                    }
+                }
             }
         }
         if fresh && is(t, .Punct, "@") {
             for k in i + 1..i + 5 { if is(toks[k], .Name, "secure") { secure = true } }
-            while toks[i].kind != T.Newline { i += 1 }
+            i = statement_end(toks, i)
             continue
         }
         if fresh && is(t, .Name, "resource") && toks[i + 1].kind == T.Name && toks[i + 2].kind == T.Text {
@@ -341,11 +761,11 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
             let kind = full[0..std.text.find_byte_in(full, 0, full.len(), '@')].clone()
             let existing = is(toks[i + 4], .Name, "existing") || is(toks[i + 3], .Name, "existing")
             out.resources.push(Resource { symbol: toks[i + 1].text.clone(), kind: bcloud.clean.one_line(kind), file: file.clone(), line: t.line, existing })
-            if !existing && open is .None { open = .Some((depth, kind, t.line, toks[i + 1].text.clone())); seen.clear() }
+            pending = .Some(PendingResource { depth, kind, line: t.line, symbol: toks[i + 1].text.clone(), existing, saw_eq: false })
             i += 3
             continue
         }
-        if fresh && (is(t, .Name, "param") || is(t, .Name, "var") || is(t, .Name, "output")) && toks[i + 1].kind == T.Name {
+        if fresh && depth == 0 && (is(t, .Name, "param") || is(t, .Name, "var") || is(t, .Name, "output")) && toks[i + 1].kind == T.Name {
             let name = toks[i + 1].text.clone()
             let k = i + 2
             while toks[k].kind != T.Newline && !is(toks[k], .Punct, "=") { k += 1 }
@@ -375,31 +795,14 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
         }
         // `name: value`, where the name may stand in quotes.
         if (t.kind == T.Name || t.kind == T.Text) && is(toks[i + 1], .Punct, ":") {
-            seen.push(bcloud.names.lower(t.text))
             let v = toks[i + 2]
             let name = if bcloud.env.is_key_name(t.text) { t.text.clone() } else { "(unusual name)" }
-            let more = is(toks[i + 3], .Punct, "?")
-            if v.kind == T.Text && v.fixed && !more {
-                let secret = bcloud.names.is_sensitive(t.text, []) && !is_about(t.text)
-                let label = if bcloud.names.lower(t.text) == "value" { secret_label(toks, i) } else { "" }
-                let field = if label == "" { t.text } else { label }
-                if !is_setting(v.text, field, false) && (secret || label != "" || is_secret_text(v.text)) {
-                    out.findings.push(Finding { rule: "hardcoded-secret", severity: .High, file: file.clone(), line: v.line, name: name.clone() })
-                }
+            check_prop_secret(file, all_, bindings, i, name, mut out)
+            if in_active_resource(res_stack) {
+                let top = res_stack.len() - 1
+                eval_resource_prop(file, toks, bindings, i, mut blocks, mut sources_end, mut res_stack[top].seen, mut out, 0)
             }
-            if embeds_secret(all_, v) { out.findings.push(Finding { rule: "hardcoded-secret", severity: .High, file: file.clone(), line: v.line, name: name.clone() }) }
-            let small = bcloud.names.lower(t.text)
-            if blocks.len() > 0 {
-                let block = blocks.len() - 1
-                if v.kind == T.Text && v.fixed && small == "access" { blocks[block].allow = bcloud.names.lower(v.text) == "allow" }
-                if v.kind == T.Text && v.fixed && small == "direction" { blocks[block].inbound = bcloud.names.lower(v.text) == "inbound" }
-                if (small == "sourceaddressprefix" || small == "sourceaddressprefixes") && i >= sources_end && holds_everywhere(toks, i + 2, mut sources_end) {
-                    blocks[block].open.push(Finding { rule: "open-to-internet", severity: .High, file: file.clone(), line: t.line, name: name.clone() })
-                }
-            }
-            if v.kind == T.Name || (v.kind == T.Text && v.fixed) {
-                if judge(t.text, v.text, v.kind == T.Text) is .Some(hit) { out.findings.push(Finding { rule: hit.0.clone(), severity: hit.1, file: file.clone(), line: t.line, name }) }
-            }
+            if v.kind == T.Name && is(toks[i + 3], .Punct, ".") && toks[i + 4].kind == T.Name && is_value_end(toks[i + 5]) { i += 5; continue }
             if !(v.kind == T.Punct) && v.kind != T.Newline { i += 3; continue }
             i += 2
             continue

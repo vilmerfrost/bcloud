@@ -115,8 +115,12 @@ test "bicep: only a rule that allows traffic in is open to the internet" {
     }
     std.test.assert_eq("a limited source", found(rule("Allow", "Inbound", "sourceAddressPrefix: '198.51.100.0/24'")), "")
     // Rules in one list do not lend each other their access or direction, whatever the order of the properties.
-    let list = "var rules = [\n  { properties: { access: 'Deny', direction: 'Inbound', sourceAddressPrefix: '*' } }\n  { properties: { sourceAddressPrefix: '*', direction: 'Outbound', access: 'Allow' } }\n  { properties: { direction: 'Inbound', sourceAddressPrefix: '*', access: 'Allow' } }\n]\n"
-    std.test.assert_eq("a list", found(list), "open-to-internet@4:sourceAddressPrefix")
+    let standalone = "var rules = [\n  { properties: { access: 'Deny', direction: 'Inbound', sourceAddressPrefix: '*' } }\n  { properties: { sourceAddressPrefix: '*', direction: 'Outbound', access: 'Allow' } }\n  { properties: { direction: 'Inbound', sourceAddressPrefix: '*', access: 'Allow' } }\n]\n"
+    std.test.assert_eq("standalone var list", found(standalone), "")
+    let inline_nsg = "resource nsg 'Microsoft.Network/networkSecurityGroups@2023-01-01' = { properties: { securityRules: [\n  { properties: { access: 'Deny', direction: 'Inbound', sourceAddressPrefix: '*' } }\n  { properties: { sourceAddressPrefix: '*', direction: 'Outbound', access: 'Allow' } }\n  { properties: { direction: 'Inbound', sourceAddressPrefix: '*', access: 'Allow' } }\n] } }\n"
+    std.test.assert_eq("inline list", found(inline_nsg), "open-to-internet@4:sourceAddressPrefix")
+    let ref_nsg = "${standalone}resource nsg 'Microsoft.Network/networkSecurityGroups@2023-01-01' = {\n  properties: {\n    securityRules: rules\n  }\n}\n"
+    std.test.assert_eq("referenced list", found(ref_nsg), "open-to-internet@4:sourceAddressPrefix")
 }
 
 test "bicep: a list of sources" {
@@ -186,7 +190,8 @@ test "bicep: Azure modes are not credentials" {
     for blank in ["", "  ", "null", "placeholder", "<password>", "<your-api-key>", "[REDACTED]", "****"] {
         std.test.assert_eq(blank, found("var adminPassword = '$blank'\nvar x = { name: 'DB_PASSWORD', value: '$blank' }\n"), "")
     }
-    std.test.assert_eq("other rules", found("var x = { publicNetworkAccess: 'Enabled', sslEnforcement: 'Disabled' }\n"), "public-network-access@1:publicNetworkAccess https-not-enforced@1:sslEnforcement")
+    std.test.assert_eq("non-resource var", found("var x = { publicNetworkAccess: 'Enabled', sslEnforcement: 'Disabled' }\n"), "")
+    std.test.assert_eq("other rules", found("resource db 'Microsoft.DBforPostgreSQL/servers@2017-12-01' = { properties: { publicNetworkAccess: 'Enabled', sslEnforcement: 'Disabled' } }\n"), "public-network-access@1:publicNetworkAccess https-not-enforced@1:sslEnforcement")
     std.test.assert_eq("mode label", found("var x = { name: 'SECRET_PROVIDER', value: 'ManagedIdentity' }\n"), "")
 }
 
@@ -211,5 +216,234 @@ test "bicep: deep and long input ends" {
         let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
         scan_text("x", part.repeat(20_000), mut r)
         assert r.resources.len() == 0
+    }
+}
+
+test "bicep: resolves var and param default indirections" {
+    let indirect = r#"
+var oldTls = 'TLS1_0'
+var pub = true
+var httpsOff = false
+var netOpen = 'Enabled'
+param tlsVersion string = 'TLS1_1'
+var a = 'TLS1_0'
+var b = a
+var cyc1 = cyc2
+var cyc2 = cyc1
+var acc = 'Allow'
+var dir = 'Inbound'
+var src = '*'
+var cidrs = ['198.51.100.0/24', src]
+var cfg = {
+  pub: true
+  tls: b
+}
+resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'mystorage'
+  properties: {
+    minimumTlsVersion: oldTls
+    allowBlobPublicAccess: pub
+    supportsHttpsTrafficOnly: httpsOff
+    publicNetworkAccess: netOpen
+  }
+}
+resource st2 'Microsoft.Storage/storageAccounts@2023-01-01' = if (deploy) {
+  name: 'mystorage2'
+  properties: {
+    minimumTlsVersion: tlsVersion
+    allowBlobPublicAccess: false
+    supportsHttpsTrafficOnly: true
+  }
+}
+resource st3 'Microsoft.Storage/storageAccounts@2023-01-01' = [for n in names: {
+  name: n
+  properties: {
+    minimumTlsVersion: cfg.tls
+    allowBlobPublicAccess: cfg.pub
+    supportsHttpsTrafficOnly: true
+  }
+}]
+resource stCyc 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'cyc'
+  properties: {
+    minimumTlsVersion: cyc1
+    allowBlobPublicAccess: false
+    supportsHttpsTrafficOnly: true
+  }
+}
+resource nsgRule 'Microsoft.Network/networkSecurityGroups/securityRules@2023-01-01' = {
+  properties: {
+    access: acc
+    direction: dir
+    sourceAddressPrefixes: cidrs
+  }
+}
+"#
+    std.test.assert_eq(
+        "indirections",
+        found(indirect),
+        "old-tls@22:minimumTlsVersion public-blob-access@23:allowBlobPublicAccess https-not-enforced@24:supportsHttpsTrafficOnly public-network-access@25:publicNetworkAccess old-tls@31:minimumTlsVersion old-tls@39:minimumTlsVersion public-blob-access@40:allowBlobPublicAccess open-to-internet@56:sourceAddressPrefixes",
+    )
+    let safe = r#"
+var safeTls = 'TLS1_2'
+var safePub = false
+var safeHttps = true
+param safeNet string = 'Disabled'
+param unboundTls string
+resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'safestorage'
+  properties: {
+    minimumTlsVersion: safeTls
+    allowBlobPublicAccess: safePub
+    supportsHttpsTrafficOnly: safeHttps
+    publicNetworkAccess: safeNet
+  }
+}
+resource st2 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'unbound'
+  properties: {
+    minimumTlsVersion: unboundTls
+    allowBlobPublicAccess: false
+    supportsHttpsTrafficOnly: true
+  }
+}
+"#
+    std.test.assert_eq("safe indirections", found(safe), "")
+}
+
+test "bicep: scopes resource rules strictly to resource blocks" {
+    let non_resources = r#"
+metadata docMeta = {
+  allowBlobPublicAccess: true
+  minimumTlsVersion: 'TLS1_0'
+  supportsHttpsTrafficOnly: false
+}
+var templateExample = {
+  allowBlobPublicAccess: true
+  minimumTlsVersion: 'TLS1_0'
+  supportsHttpsTrafficOnly: false
+  publicNetworkAccess: 'Enabled'
+  access: 'Allow'
+  direction: 'Inbound'
+  sourceAddressPrefix: '*'
+}
+param defaultObj object = {
+  allowBlobPublicAccess: true
+  minimumTlsVersion: 'TLS1_0'
+}
+output exampleOut object = {
+  allowBlobPublicAccess: true
+  minimumTlsVersion: 'TLS1_0'
+  publicNetworkAccess: 'Enabled'
+}
+type StorageDoc = {
+  allowBlobPublicAccess: bool
+  minimumTlsVersion: 'TLS1_0' | 'TLS1_2'
+}
+module stMod './storage.bicep' = {
+  name: 'mod'
+  params: {
+    allowBlobPublicAccess: true
+    minimumTlsVersion: 'TLS1_0'
+  }
+}
+"#
+    std.test.assert_eq("non-resource blocks clean", found(non_resources), "")
+    let var_with_secret = r#"
+var doc = {
+  allowBlobPublicAccess: true
+  minimumTlsVersion: 'TLS1_0'
+  adminPassword: 'hunter22realpassword'
+}
+"#
+    std.test.assert_eq("var secret still fires", found(var_with_secret), "hardcoded-secret@5:adminPassword")
+    let ref_resource = r#"
+var doc = {
+  allowBlobPublicAccess: true
+  minimumTlsVersion: 'TLS1_0'
+  supportsHttpsTrafficOnly: false
+}
+resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'mystorage'
+  properties: doc
+}
+"#
+    std.test.assert_eq(
+        "resource referencing var object fires",
+        found(ref_resource),
+        "public-blob-access@3:allowBlobPublicAccess old-tls@4:minimumTlsVersion https-not-enforced@5:supportsHttpsTrafficOnly",
+    )
+}
+
+test "bicep: malformed syntax emits bicep-syntax diagnostic" {
+    for bad in [
+        "resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: 'st1'\n",
+        "var arr = [1, 2\n",
+        "var x = func(1, 2\n",
+        "var ok = 1\n}\n",
+        "var ok = 1\n]\n",
+        "var ok = 1\n)\n",
+        "var x = { a: [1 } ]\n",
+        "var s = 'unterminated\nvar y = 'ok'\n",
+        "var s = 'unterminated",
+        "var s = '''\nmultiline without end\n",
+        "/* unclosed comment\nvar x = 1\n",
+        r#"var s = 'hello ${unclosed"#,
+        "resource st 'Microsoft.Storage/storageAccounts@2023-01-01'\n",
+        "var x =\n",
+        "var x = \"double-quoted\"\n",
+        "???\n",
+        "not valid bicep syntax at all\n",
+    ] {
+        let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
+        scan_text("bad.bicep", bad, mut r)
+        let has_syntax = false
+        for f in r.findings {
+            if f.rule == "bicep-syntax" && f.severity == Severity.High { has_syntax = true }
+        }
+        assert has_syntax
+    }
+    for good in [
+        "",
+        "// only a comment\n/* block comment */\n",
+        std.text.from_utf8_lossy(b"\xEF\xBB\xBFvar bom = 'ok'\n"),
+        "#disable-next-line no-unused-params\nparam unused string = 'ok'\n",
+        "var x = cond\n  ? 'a'\n  : 'b'\n",
+        "type Mode =\n  | 'a'\n  | 'b'\n",
+        "using './main.bicep'\nparam location = 'westeurope'\n",
+        "@metadata({\n  description: 'ok'\n})\nparam p string = 'ok'\n",
+    ] {
+        std.test.assert_eq("valid syntax", found(good), "")
+    }
+}
+
+test "bicep: CLI and MCP surface indirection, scoping and malformed syntax" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcloud-bicep-e2e-")?
+        defer tmp.close()?
+        let s = bcloud.app.Settings { root: tmp.path() }
+        // 1. Indirection fires in CLI text, CLI JSON and MCP; safe negative control is clean.
+        std.sys.write_text(tmp.join("main.bicep")?, "var oldTls = 'TLS1_0'\nvar pub = true\nresource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: 's'\n  properties: {\n    minimumTlsVersion: oldTls\n    allowBlobPublicAccess: pub\n    supportsHttpsTrafficOnly: true\n  }\n}\n")?
+        let cli_txt = bcloud.app.run(s, ["bicep", "audit", "."])
+        assert cli_txt.code == 1 && cli_txt.out.contains("old-tls") && cli_txt.out.contains("public-blob-access")
+        let cli_json = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert cli_json.code == 1 && cli_json.out.contains("\"rule\":\"old-tls\"") && cli_json.out.contains("\"rule\":\"public-blob-access\"")
+        let mcp_call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_bicep_audit","arguments":{"dir":"."}}}"#
+        let mcp_ind = bcloud.mcp.handle(s, mcp_call) ?? ""
+        assert mcp_ind.contains("\"isError\":false") && mcp_ind.contains("old-tls") && mcp_ind.contains("public-blob-access")
+        // 2. Non-resource var/output/metadata blocks produce 0 findings.
+        std.sys.write_text(tmp.join("main.bicep")?, "metadata m = { allowBlobPublicAccess: true }\nvar doc = { allowBlobPublicAccess: true, minimumTlsVersion: 'TLS1_0' }\noutput o object = { supportsHttpsTrafficOnly: false }\n")?
+        let clean_json = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert clean_json.code == 0 && clean_json.out.contains("\"findings\":[]")
+        let mcp_clean = bcloud.mcp.handle(s, mcp_call) ?? ""
+        assert mcp_clean.contains("\\\"findings\\\":[]")
+        // 3. Malformed syntax exits 1 and surfaces bicep-syntax in CLI text, JSON and MCP.
+        std.sys.write_text(tmp.join("main.bicep")?, "resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: 's'\n")?
+        let bad_txt = bcloud.app.run(s, ["bicep", "audit", "."])
+        assert bad_txt.code == 1 && bad_txt.out.contains("bicep-syntax")
+        let bad_json = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert bad_json.code == 1 && bad_json.out.contains("\"rule\":\"bicep-syntax\"")
+        let mcp_bad = bcloud.mcp.handle(s, mcp_call) ?? ""
+        assert mcp_bad.contains("\"isError\":false") && mcp_bad.contains("bicep-syntax")
     }
 }

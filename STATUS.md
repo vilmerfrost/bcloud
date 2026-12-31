@@ -7,4 +7,4 @@ Blood 0.0.28 with bsafe 0.4.0 and btelemetry 0.4.0.
 - F20 groups SQL calls, flags likely N+1 queries, explains sequential scans and compares PostgreSQL plans.
 
 See [README.md](README.md) for example inputs, limits, exit codes and MCP arguments.
-The release gate includes uncached tests, 18 torture checks with zero leaked bytes, hazard and lint scans, and cold offline runs under one second on macOS arm64 and Linux x86_64.
+The release gate includes uncached tests, 19 torture checks with zero leaked bytes, hazard and lint scans, and cold offline runs under one second on macOS arm64 and Linux x86_64.

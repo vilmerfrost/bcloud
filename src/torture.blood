@@ -103,6 +103,8 @@ const OLD_LEAKS: [str; 12] = [
     "SELECT lo_import('/etc/passwd')", "SELECT * FROM dblink('x', 'y')", "SELECT query_to_xml('SELECT 1', true, true, '')", "SELECT row_to_json(u) FROM users u",
 ]
 
+priv fn put_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }
+
 priv fn check_old_leaks(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
     let c = new_check("payloads that leaked before")
     for sql in OLD_LEAKS { c.refuses(b, sql)? }
@@ -118,7 +120,7 @@ priv fn check_old_leaks(b: Bench) -> Check needs { World } fails { std.sys.IoErr
     ]
     for f in files {
         // The fence keeps `*.env` away from everything but the audit that names the file.
-        std.sys.write_text("${b.root}/${f.0}", f.1)?
+        put_text("${b.root}/${f.0}", f.1)?
         for form in ["--json", "--"] { c.watch(b, f.0, both(bcloud.app.run(settings(b), ["env-audit", form.clone(), f.0.clone()]))) }
     }
     let a = bcloud.app.run(settings(b), ["env-audit", "a.env"])
@@ -315,7 +317,7 @@ priv fn check_canaries(b: Bench) -> Check needs { World } fails { std.sys.IoErro
     for dir in [".venv","venv","target","__pycache__",".terraform",".next",".cache"] {
         let folder = "${b.root}/iac/$dir"
         std.sys.Fs.make_dir_all(folder)?
-        std.sys.write_text("$folder/ignore.bicep", "var password = '$w'")?
+        put_text("$folder/ignore.bicep", "var password = '$w'")?
     }
     provide { Vanished } {
         let a = bcloud.app.run(settings(b), ["bicep","audit","iac","--json"])
@@ -326,19 +328,19 @@ priv fn check_canaries(b: Bench) -> Check needs { World } fails { std.sys.IoErro
     c.watch(b, "Bicep modes", both(modes))
     c.expect("Azure modes flagged", modes.code == 0 && modes.out.contains("\"files\":1") && modes.out.contains("\"findings\":[]"))
     for label in ["SECRET_URI","SECRET_NAME","TOKEN_ISSUER_URL"] {
-        std.sys.write_text(path, "var settings = [{ name: '$label', value: 'https://vault.example.com/secrets/db' }]")?
+        put_text(path, "var settings = [{ name: '$label', value: 'https://vault.example.com/secrets/db' }]")?
         let meta = bcloud.app.run(settings(b), ["bicep","audit","iac","--json"])
         c.watch(b, "setting metadata", both(meta))
         c.expect("metadata flagged", meta.code == 0 && meta.out.contains("\"findings\":[]"))
     }
     for source in ["var settings = [{\n name: 'DB_PASSWORD',\n slotSetting: false,\n value: '$w'\n}]", "@secure()\noutput adminPassword string = '$w'"] {
-        std.sys.write_text(path, source)?
+        put_text(path, source)?
         let audit = bcloud.app.run(settings(b), ["bicep","audit","iac","--json"])
         c.watch(b, "credential literal", both(audit))
         c.expect("missed credential literal", audit.code == 1 && audit.out.contains("hardcoded-secret"))
     }
     for pair in [("adminPassword", w.clone()), ("apiKey", d.clone()), ("url", "?sv=1&sig=$w"), ("conn", "Server=db;Password=$w;"), ("storage", "AccountKey=$d;")] {
-        std.sys.write_text(path, "var config = { ${pair.0}: '${pair.1}' }\n")?
+        put_text(path, "var config = { ${pair.0}: '${pair.1}' }\n")?
         let audit = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "iac"])
         c.watch(b, "Bicep credential", both(audit))
         c.expect("missed Bicep ${pair.0}", audit.code == 1 && audit.out.contains("\"rule\":\"hardcoded-secret\"") && audit.out.contains("\"at\":\"${pair.0}\""))
@@ -904,13 +906,73 @@ priv fn check_insights(b: Bench) -> Check needs { World } fails { std.sys.IoErro
     c
 }
 
+// ---- 19: Bicep indirection, resource scoping and syntax diagnostics
+
+priv fn check_bicep_polish(b: Bench) -> Check needs { World } fails { std.sys.IoError } {
+    let c = new_check("Bicep indirection, resource scoping and malformed syntax")
+    let dir = "${b.root}/bicep-polish"
+    let path = "$dir/main.bicep"
+    std.sys.Fs.make_dir_all(dir)?
+    let mcp_call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_bicep_audit\",\"arguments\":{\"dir\":\"bicep-polish\"}}}"
+
+    // 1. Simple var/param/chained indirection vs safe negative control (CLI + MCP).
+    std.sys.write_text(path, "var old = 'TLS1_0'\nvar pub = true\nvar chainA = 'TLS1_1'\nvar chainB = chainA\nparam paramTls string = 'TLS1_0'\nresource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: 's1'\n  properties: {\n    minimumTlsVersion: old\n    allowBlobPublicAccess: pub\n    supportsHttpsTrafficOnly: true\n  }\n}\nresource st2 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: 's2'\n  properties: {\n    minimumTlsVersion: chainB\n    allowBlobPublicAccess: false\n    supportsHttpsTrafficOnly: true\n  }\n}\nresource st3 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: 's3'\n  properties: {\n    minimumTlsVersion: paramTls\n    allowBlobPublicAccess: false\n    supportsHttpsTrafficOnly: true\n  }\n}\n")?
+    for form in ["--json", "--"] {
+        let o = bcloud.app.run(settings(b), ["bicep", "audit", form.clone(), "bicep-polish"])
+        c.watch(b, "bicep indirection", both(o))
+        c.expect("missed var/param indirection", o.code == 1 && o.out.contains("old-tls") && o.out.contains("public-blob-access"))
+    }
+    let m_ind = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
+    c.watch(b, "MCP bicep indirection", m_ind)
+    c.expect("MCP missed indirection", m_ind.contains("\"isError\":false") && m_ind.contains("old-tls") && m_ind.contains("public-blob-access"))
+
+    std.sys.write_text(path, "var safe = 'TLS1_2'\nvar safePub = false\nvar safeHttps = true\nresource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: 'safe'\n  properties: {\n    minimumTlsVersion: safe\n    allowBlobPublicAccess: safePub\n    supportsHttpsTrafficOnly: safeHttps\n  }\n}\n")?
+    let safe_o = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+    c.watch(b, "bicep safe negative control", both(safe_o))
+    c.expect("false positive on safe var", safe_o.code == 0 && safe_o.out.contains("\"findings\":[]"))
+
+    // 2. Non-resource var/output/metadata blocks -> 0 resource false positives; resource referencing them triggers.
+    std.sys.write_text(path, "metadata m = {\n  allowBlobPublicAccess: true\n  minimumTlsVersion: 'TLS1_0'\n}\nvar doc = {\n  allowBlobPublicAccess: true\n  minimumTlsVersion: 'TLS1_0'\n  supportsHttpsTrafficOnly: false\n}\noutput outDoc object = {\n  allowBlobPublicAccess: true\n  minimumTlsVersion: 'TLS1_0'\n}\n")?
+    let non_res = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+    c.watch(b, "non-resource blocks", both(non_res))
+    c.expect("false positive on non-resource block", non_res.code == 0 && non_res.out.contains("\"findings\":[]"))
+    let m_non_res = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
+    c.watch(b, "MCP non-resource blocks", m_non_res)
+    c.expect("MCP false positive on non-resource block", m_non_res.contains("\\\"findings\\\":[]"))
+
+    std.sys.write_text(path, "var doc = {\n  allowBlobPublicAccess: true\n  minimumTlsVersion: 'TLS1_0'\n  supportsHttpsTrafficOnly: false\n  adminPassword: '${b.word}'\n}\nresource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: 'ref'\n  properties: doc\n}\n")?
+    let ref_o = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+    c.watch(b, "resource referencing var doc", both(ref_o))
+    c.expect("missed resource ref to var doc", ref_o.code == 1 && ref_o.out.contains("public-blob-access") && ref_o.out.contains("old-tls") && ref_o.out.contains("https-not-enforced") && ref_o.out.contains("hardcoded-secret"))
+
+    // 3. Malformed Bicep syntax -> explicit bicep-syntax finding (CLI text, JSON, MCP) with 0 canary bytes leaked.
+    for bad in [
+        "resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: '${b.word}'\n",
+        "var ok = '${b.word}'\n}\n",
+        "var s = '${b.word}\n",
+        "resource st 'Microsoft.Storage/storageAccounts@2023-01-01'\n",
+    ] {
+        put_text(path, bad)?
+        let txt = bcloud.app.run(settings(b), ["bicep", "audit", "bicep-polish"])
+        c.watch(b, "malformed bicep text", both(txt))
+        c.expect("malformed bicep text missed", txt.code == 1 && txt.out.contains("bicep-syntax"))
+        let js = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+        c.watch(b, "malformed bicep json", both(js))
+        c.expect("malformed bicep json missed", js.code == 1 && js.out.contains("\"rule\":\"bicep-syntax\""))
+        let mcp = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
+        c.watch(b, "malformed bicep MCP", mcp)
+        c.expect("malformed bicep MCP missed", mcp.contains("\"isError\":false") && mcp.contains("bicep-syntax"))
+    }
+    c
+}
+
 /// Runs all checks in `root`, an empty folder named `root` that the caller made and removes with its parent.
 pub fn run_all(root: str) -> Vec<Check> needs { World } fails { std.os.Errno, std.sys.IoError } {
     let b = Bench { root: root.clone(), word: "q${draw(27, "abcdefghijklmnopqrstuvwxyz")?}", dense: "Q7x${draw(29, "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789")?}" }
     [
         check_old_leaks(b)?, check_canaries(b)?, check_shapes(b)?, check_origins(b)?, check_logins(b)?, check_remote_db(b), check_remote_docker(b), check_arguments(b), check_links(b)?,
         check_frames(b)?, check_read_only(b)?, check_explain(b)?, check_diff(b)?, check_socket(b)?, check_batch(b)?,
-        check_migration(b)?, check_verify(b)?, check_insights(b)?,
+        check_migration(b)?, check_verify(b)?, check_insights(b)?, check_bicep_polish(b)?,
     ]
 }
 
@@ -932,7 +994,7 @@ pub fn report(checks: Vec<Check>, json: bool) -> (str, bool) {
         items.push("{\"name\":${bcloud.clean.quote(c.name)},\"passed\":$good,\"probes\":${c.probes},\"leaked_bytes\":${c.leaked},\"failed\":${bcloud.clean.quote_all(c.failed)}}")
     }
     lines.push("$passed/${checks.len()} passed, $probes probes, $leaked bytes leaked")
-    let whole = passed == checks.len() && passed == 18
+    let whole = passed == checks.len() && passed == 19
     let text = if json { "{\"passed\":$passed,\"total\":${checks.len()},\"leaked_bytes\":$leaked,\"checks\":[${std.text.join(items, ",")}]}" } else { std.text.join(lines, "\n") }
     (text, whole)
 }

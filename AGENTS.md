@@ -6,7 +6,7 @@ The environment auditor unwraps single-line YAML quotes. Empty quotes, `null # n
 A quoted `DATABASE_URL` works with `pg --env-file`. Each JSON key keeps its own value, including duplicate keys.
 
 In Bicep, match Azure modes and placeholders as whole literals only. Pair each app setting with its own label.
-Keep credential, network and TLS tests separate.
+Keep credential, network and TLS tests separate. Resolve simple top-level `var` and `param` default indirections (cycle-safe up to depth 8), scope resource security rules strictly to `resource` blocks (while still checking hardcoded secrets globally and resolving `var` objects/lists referenced by resources), and report malformed Bicep syntax as a high-severity `bicep-syntax` finding with fixed diagnostics and zero raw file text.
 
 Use `bcloud pg query --help`, `bcloud docker logs --help` or `bcloud env-audit --help` without a connection. Missing targets, unknown options and repeated single-use flags return 2. An unknown flag or MCP argument is named when it is a plain lowercase word, cut at `=`, so a value is never repeated. With `--json`, usage errors give one hint on stderr and a structured error on stdout.
 
@@ -55,7 +55,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 | `src/env_audit.blood`, `src/env_diff.blood`, `src/docker.blood`, `src/bicep.blood` | the other inspectors |
 | `src/clean.blood`, `src/config.blood` | the last step before output, `bcloud.toml` |
 | `src/app.blood`, `src/cli.blood`, `src/mcp.blood`, `src/main.blood` | commands, command line, MCP, the program |
-| `src/mock.blood`, `src/torture.blood` | servers that send secrets, and the 18 checks |
+| `src/mock.blood`, `src/torture.blood` | servers that send secrets, and the 19 checks |
 
 ## Rules for changes
 
@@ -75,7 +75,7 @@ Keep pinned file reads and limit each environment file exception to the explicit
 
 ```sh
 blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test
-blood build --release -o ./bcloud && ./bcloud torture-check --all   # 18/18, 0 bytes leaked
+blood build --release -o ./bcloud && ./bcloud torture-check --all   # 19/19, 0 bytes leaked
 bsynth scan --repo . --json
 ```
 

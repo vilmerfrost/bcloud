@@ -31,7 +31,7 @@ priv fn tools() -> str {
         tool(Tool { name: "bcloud_docker_ps", about: "Containers of the local Docker daemon.", props: "\"all\":{\"type\":\"boolean\",\"description\":\"Include stopped containers\",\"default\":false}", required: "" }),
         tool(Tool { name: "bcloud_docker_logs", about: "The end of a container's log, redacted.", props: "${text("container", "name or id")},\"tail\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Number of recent log lines\",\"default\":200}", required: "\"container\"" }),
         tool(Tool { name: "bcloud_docker_inspect", about: "Container state, user, privileges, mounts, ports and environment key names. No environment values.", props: text("container", "name or id"), required: "\"container\"" }),
-        tool(Tool { name: "bcloud_bicep_audit", about: "Secrets, public access, TLS, resources and skipped paths with reasons.", props: r#""dir":{"type":"string","description":"Folder below the root","default":"."}"#, required: "" }),
+        tool(Tool { name: "bcloud_bicep_audit", about: "Secrets, public access, TLS, syntax diagnostics, resources and skipped paths with reasons.", props: r#""dir":{"type":"string","description":"Folder below the root","default":"."}"#, required: "" }),
     ], ",")
 }
 
