@@ -810,3 +810,114 @@ resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {
         }
     }
 }
+
+test "bicep: QA regressions deep member chains and inline nested child resources" {
+    // 1. 4-hop+ chained member lookup (a -> b -> c -> d -> mode) + 6-hop chain + cyclic member references.
+    let deep_chain = r#"
+var a = { n: 'Enabled' }
+var b = { n: a.n }
+var c = { n: b.n }
+var d = { n: c.n }
+var mode = d.n
+var e = { n: d.n }
+var f = { n: e.n }
+var deepMode = f.n
+var cyc1 = { n: cyc2.n }
+var cyc2 = { n: cyc1.n }
+var cycMode = cyc1.n
+resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = { name: 'storeqa', properties: { supportsHttpsTrafficOnly: true, minimumTlsVersion: 'TLS1_2', allowBlobPublicAccess: false, publicNetworkAccess: mode } }
+resource stDeep 'Microsoft.Storage/storageAccounts@2023-01-01' = { name: 'storeqa2', properties: { supportsHttpsTrafficOnly: true, minimumTlsVersion: 'TLS1_2', allowBlobPublicAccess: false, publicNetworkAccess: deepMode } }
+resource stCyc 'Microsoft.Storage/storageAccounts@2023-01-01' = { name: 'storeqa3', properties: { supportsHttpsTrafficOnly: true, minimumTlsVersion: 'TLS1_2', allowBlobPublicAccess: false, publicNetworkAccess: cycMode } }
+"#
+    std.test.assert_eq(
+        "4-hop and 6-hop chained member lookup with cycle control",
+        found(deep_chain),
+        "public-network-access@13:publicNetworkAccess public-network-access@14:publicNetworkAccess",
+    )
+
+    // 2. Inline comma-separated and brace-adjacent nested child resource declarations.
+    let inline_child = "resource blobs 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01' existing = { name: 'storeqa/default', resource logs 'containers' = { name: 'logs', properties: { publicAccess: 'Blob' } } }\n"
+    let r_inline = Report { files: 0, resources: [], findings: [], skipped: 0 }
+    scan_text("inline.bicep", inline_child, mut r_inline)
+    assert r_inline.resources.len() == 2
+    assert r_inline.resources[0].symbol == "blobs" && r_inline.resources[0].existing
+    assert r_inline.resources[1].symbol == "logs" && r_inline.resources[1].kind == "containers" && !r_inline.resources[1].existing
+    let inline_got = std.text.join(["${f.rule}@${f.line}:${f.name}" for f in r_inline.findings], " ")
+    std.test.assert_eq("inline comma nested child", inline_got, "public-blob-access@1:publicAccess")
+
+    let brace_child = "resource blobs 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01' existing = { resource logs 'containers' = { name: 'logs', properties: { publicAccess: 'Container' } }, resource safe 'containers' = { name: 'safe', properties: { publicAccess: 'None' } } }\n"
+    let r_brace = Report { files: 0, resources: [], findings: [], skipped: 0 }
+    scan_text("brace.bicep", brace_child, mut r_brace)
+    assert r_brace.resources.len() == 3
+    let brace_got = std.text.join(["${f.rule}@${f.line}:${f.name}" for f in r_brace.findings], " ")
+    std.test.assert_eq("brace-adjacent inline children", brace_got, "public-blob-access@1:publicAccess")
+
+    // 3. Inline malformed child resources -> bicep-syntax with zero raw snippet leakage.
+    let marker = "LEAK_GUARD_SENTINEL_XYZ"
+    for bad_inline in [
+        "resource blobs 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01' existing = { name: 'storeqa/default', resource logs 'containers' unexpected = { name: '$marker' } }\n",
+        "resource blobs 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01' existing = { name: 'storeqa/default', resource logs 'containers' = if () { name: '$marker' } }\n",
+        "resource blobs 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01' existing = { resource logs 'containers' unexpected = { name: '$marker' } }\n",
+        "resource blobs 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01' existing = { name: 'storeqa/default', resource logs = { name: '$marker' } }\n",
+    ] {
+        let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
+        scan_text("bad_inline.bicep", bad_inline, mut r)
+        let has_syntax = false
+        for f in r.findings {
+            if f.rule == "bicep-syntax" && f.severity == Severity.High { has_syntax = true }
+            assert !f.name.contains(marker) && !f.rule.contains(marker)
+        }
+        assert has_syntax
+    }
+
+    // 4. Control: property key named `resource: 'value'` inside objects must not trigger false bicep-syntax.
+    let prop_ctrl = r#"
+var meta = { name: 'v', resource: 'value' }
+resource zone 'Microsoft.Network/dnsZones@2018-05-01' = { name: 'example.org', tags: { resource: 'value' } }
+resource custom 'Microsoft.Resources/deployments@2022-09-01' = { name: 'dep', resource: 'value' }
+"#
+    let r_ctrl = Report { files: 0, resources: [], findings: [], skipped: 0 }
+    scan_text("ctrl.bicep", prop_ctrl, mut r_ctrl)
+    assert r_ctrl.findings.is_empty() && r_ctrl.resources.len() == 2
+
+    // 5. E2E CLI text, CLI JSON, and MCP for deep chain, inline child, inline malformed, and control.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcloud-bicep-qa-")?
+        defer tmp.close()?
+        let s = bcloud.app.Settings { root: tmp.path() }
+        let mcp_call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_bicep_audit","arguments":{"dir":"."}}}"#
+
+        std.sys.write_text(tmp.join("main.bicep")?, deep_chain)?
+        let dc_txt = bcloud.app.run(s, ["bicep", "audit", "."])
+        assert dc_txt.code == 1 && dc_txt.out.contains("public-network-access")
+        let dc_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert dc_js.code == 1 && dc_js.out.contains("\"rule\":\"public-network-access\"")
+        let dc_mcp = bcloud.mcp.handle(s, mcp_call) ?? ""
+        assert dc_mcp.contains("\"isError\":false") && dc_mcp.contains("public-network-access")
+
+        std.sys.write_text(tmp.join("main.bicep")?, inline_child)?
+        let ic_txt = bcloud.app.run(s, ["bicep", "audit", "."])
+        assert ic_txt.code == 1 && ic_txt.out.contains("2 resources") && ic_txt.out.contains("public-blob-access")
+        let ic_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert ic_js.code == 1 && ic_js.out.contains("\"symbol\":\"logs\"") && ic_js.out.contains("\"rule\":\"public-blob-access\"")
+        let ic_mcp = bcloud.mcp.handle(s, mcp_call) ?? ""
+        assert ic_mcp.contains("\"isError\":false") && ic_mcp.contains("\\\"symbol\\\":\\\"logs\\\"") && ic_mcp.contains("public-blob-access")
+
+        for bad_src in [
+            "resource blobs 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01' existing = { name: 'storeqa/default', resource logs 'containers' unexpected = { name: '$marker' } }\n",
+            "resource blobs 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01' existing = { name: 'storeqa/default', resource logs 'containers' = if () { name: '$marker' } }\n",
+        ] {
+            std.sys.write_text(tmp.join("main.bicep")?, bad_src)?
+            let bi_txt = bcloud.app.run(s, ["bicep", "audit", "."])
+            assert bi_txt.code == 1 && bi_txt.out.contains("bicep-syntax") && !bi_txt.out.contains(marker)
+            let bi_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+            assert bi_js.code == 1 && bi_js.out.contains("\"rule\":\"bicep-syntax\"") && !bi_js.out.contains(marker)
+            let bi_mcp = bcloud.mcp.handle(s, mcp_call) ?? ""
+            assert bi_mcp.contains("\"isError\":false") && bi_mcp.contains("bicep-syntax") && !bi_mcp.contains(marker)
+        }
+
+        std.sys.write_text(tmp.join("main.bicep")?, prop_ctrl)?
+        let ct_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert ct_js.code == 0 && ct_js.out.contains("\"findings\":[]")
+    }
+}

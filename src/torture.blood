@@ -1050,6 +1050,50 @@ priv fn check_bicep_polish(b: Bench) -> Check needs { World } fails { std.sys.Io
         c.watch(b, "MCP M1 non-object params", m_m1)
         c.expect("M1 did not return -32602 error envelope", m_m1.contains("\"error\":{\"code\":-32602,") && !m_m1.contains("\"result\":"))
     }
+
+    // 10. QA fix: 4-hop+ chained member lookup (a -> b -> c -> d -> mode) + cyclic member safety.
+    put_text(path, "var a = { n: 'Enabled' }\nvar b = { n: a.n }\nvar c = { n: b.n }\nvar d = { n: c.n }\nvar mode = d.n\nvar cycA = { n: cycB.n }\nvar cycB = { n: cycA.n }\nvar cycMode = cycA.n\nresource st 'Microsoft.Storage/storageAccounts@2023-01-01' = { name: 'storeqa', properties: { supportsHttpsTrafficOnly: true, minimumTlsVersion: 'TLS1_2', allowBlobPublicAccess: false, publicNetworkAccess: mode } }\nresource stCyc 'Microsoft.Storage/storageAccounts@2023-01-01' = { name: 'storecyc', properties: { supportsHttpsTrafficOnly: true, minimumTlsVersion: 'TLS1_2', allowBlobPublicAccess: false, publicNetworkAccess: cycMode } }\n")?
+    for form in ["--json", "--"] {
+        let o = bcloud.app.run(settings(b), ["bicep", "audit", form.clone(), "bicep-polish"])
+        c.watch(b, "bicep 4-hop member chain", both(o))
+        c.expect("4-hop member chain missed public-network-access", o.code == 1 && o.out.contains("public-network-access"))
+    }
+    let m_chain = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
+    c.watch(b, "MCP 4-hop member chain", m_chain)
+    c.expect("MCP 4-hop member chain missed public-network-access", m_chain.contains("\"isError\":false") && m_chain.contains("public-network-access"))
+
+    // 11. QA fix: inline comma-separated nested child resource + inline malformed child + resource-key control.
+    put_text(path, "resource blobs 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01' existing = { name: 'storeqa/default', resource logs 'containers' = { name: 'logs', properties: { publicAccess: 'Blob' } } }\n")?
+    let ic_txt = bcloud.app.run(settings(b), ["bicep", "audit", "bicep-polish"])
+    c.watch(b, "bicep inline child text", both(ic_txt))
+    c.expect("inline child text missed inventory or finding", ic_txt.code == 1 && ic_txt.out.contains("2 resources") && ic_txt.out.contains("public-blob-access"))
+    let ic_js = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+    c.watch(b, "bicep inline child json", both(ic_js))
+    c.expect("inline child json missed inventory or finding", ic_js.code == 1 && ic_js.out.contains("\"symbol\":\"logs\"") && ic_js.out.contains("\"rule\":\"public-blob-access\""))
+    let m_ic = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
+    c.watch(b, "MCP inline child", m_ic)
+    c.expect("MCP inline child missed inventory or finding", m_ic.contains("\"isError\":false") && m_ic.contains("\\\"symbol\\\":\\\"logs\\\"") && m_ic.contains("public-blob-access"))
+
+    for bad_inline in [
+        "resource blobs 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01' existing = { name: 'storeqa/default', resource logs 'containers' unexpected = { name: '${b.word}' } }\n",
+        "resource blobs 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01' existing = { name: 'storeqa/default', resource logs 'containers' = if () { name: '${b.word}' } }\n",
+    ] {
+        put_text(path, bad_inline)?
+        let bi_txt = bcloud.app.run(settings(b), ["bicep", "audit", "bicep-polish"])
+        c.watch(b, "bicep inline malformed text", both(bi_txt))
+        c.expect("inline malformed text missed bicep-syntax", bi_txt.code == 1 && bi_txt.out.contains("bicep-syntax"))
+        let bi_js = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+        c.watch(b, "bicep inline malformed json", both(bi_js))
+        c.expect("inline malformed json missed bicep-syntax", bi_js.code == 1 && bi_js.out.contains("\"rule\":\"bicep-syntax\""))
+        let m_bi = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
+        c.watch(b, "MCP inline malformed", m_bi)
+        c.expect("MCP inline malformed missed bicep-syntax", m_bi.contains("\"isError\":false") && m_bi.contains("bicep-syntax"))
+    }
+
+    put_text(path, "var meta = { name: 'v', resource: 'value' }\nresource zone 'Microsoft.Network/dnsZones@2018-05-01' = { name: 'example.org', tags: { resource: 'value' } }\n")?
+    let ctrl_js = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+    c.watch(b, "bicep resource key control", both(ctrl_js))
+    c.expect("false bicep-syntax on property key named resource", ctrl_js.code == 0 && ctrl_js.out.contains("\"findings\":[]"))
     c
 }
 

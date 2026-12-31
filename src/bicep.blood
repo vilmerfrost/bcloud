@@ -447,38 +447,52 @@ priv fn lookup_obj_field(toks: Vec<Tok>, from: u64, to: u64, field_name: str) ->
     .None
 }
 
-priv fn resolve_value(toks: Vec<Tok>, bindings: std.Map<str, Binding>, move b: Binding, depth: u64) -> Option<Binding> {
-    if depth >= 8 { return .None }
+const MAX_BINDING_DEPTH: u64 = 24
+const MAX_BINDING_STEPS: u64 = 128
+
+priv fn resolve_value(toks: Vec<Tok>, bindings: std.Map<str, Binding>, move b: Binding, depth: u64, mut budget: u64) -> Option<Binding> {
     match b {
-        Binding.Alias { target } => resolve_name(toks, bindings, target, depth + 1),
-        Binding.Member { root, fields } => resolve_chain(toks, bindings, root, fields, depth + 1),
+        Binding.Alias { target } => {
+            if depth >= MAX_BINDING_DEPTH || budget == 0 { return .None }
+            budget -= 1
+            resolve_name(toks, bindings, target, depth + 1, mut budget)
+        }
+        Binding.Member { root, fields } => resolve_chain(toks, bindings, root, fields, depth, mut budget),
         other => .Some(other),
     }
 }
 
-priv fn resolve_name(toks: Vec<Tok>, bindings: std.Map<str, Binding>, name: str, depth: u64) -> Option<Binding> {
-    if depth >= 8 { return .None }
+priv fn resolve_name(toks: Vec<Tok>, bindings: std.Map<str, Binding>, name: str, depth: u64, mut budget: u64) -> Option<Binding> {
+    if depth >= MAX_BINDING_DEPTH || budget == 0 { return .None }
+    budget -= 1
     let .Some(b) = bindings.lookup(name) else { return .None }
-    resolve_value(toks, bindings, move b, depth)
+    resolve_value(toks, bindings, move b, depth, mut budget)
 }
 
-priv fn resolve_chain(toks: Vec<Tok>, bindings: std.Map<str, Binding>, root: str, fields: Vec<str>, depth: u64) -> Option<Binding> {
-    if depth >= 8 || fields.len() == 0 || fields.len() > 8 { return .None }
-    let .Some(cur) = resolve_name(toks, bindings, root, depth) else { return .None }
+priv fn resolve_chain(toks: Vec<Tok>, bindings: std.Map<str, Binding>, root: str, fields: Vec<str>, depth: u64, mut budget: u64) -> Option<Binding> {
+    if depth >= MAX_BINDING_DEPTH || budget == 0 || fields.len() == 0 || fields.len() > MAX_BINDING_DEPTH { return .None }
+    let .Some(cur) = resolve_name(toks, bindings, root, depth + 1, mut budget) else { return .None }
     let step = depth
     for field in fields {
-        if step >= 8 { return .None }
+        if step >= MAX_BINDING_DEPTH || budget == 0 { return .None }
         let Binding.Obj { from, to } = cur else { return .None }
         let .Some(next) = lookup_obj_field(toks, from, to, field) else { return .None }
         step += 1
-        let .Some(resolved) = resolve_value(toks, bindings, move next, step) else { return .None }
+        budget -= 1
+        let .Some(resolved) = resolve_value(toks, bindings, move next, step, mut budget) else { return .None }
         cur = resolved
     }
     .Some(cur)
 }
 
+priv fn resolve_chain_top(toks: Vec<Tok>, bindings: std.Map<str, Binding>, root: str, fields: Vec<str>) -> Option<Binding> {
+    let budget = MAX_BINDING_STEPS
+    resolve_chain(toks, bindings, root, fields, 0, mut budget)
+}
+
 priv fn resolve_binding(toks: Vec<Tok>, bindings: std.Map<str, Binding>, name: str) -> Option<Binding> {
-    resolve_name(toks, bindings, name, 0)
+    let budget = MAX_BINDING_STEPS
+    resolve_name(toks, bindings, name, 0, mut budget)
 }
 
 priv fn resolve_scalar_name(toks: Vec<Tok>, bindings: std.Map<str, Binding>, name: str) -> Option<(str, bool)> {
@@ -494,7 +508,7 @@ priv fn resolve_scalar_at(toks: Vec<Tok>, bindings: std.Map<str, Binding>, val_i
     if v.kind == T.Text && v.fixed && !is(toks[val_i + 1], .Punct, "?") { return .Some((v.text.clone(), true)) }
     if v.kind == T.Name && is_value_end(toks[val_i + 1]) { return resolve_scalar_name(toks, bindings, v.text) }
     if parse_member_chain(toks, val_i, toks.len()) is .Some(chain) && is_value_end(toks[chain.2]) {
-        if resolve_chain(toks, bindings, chain.0, chain.1, 0) is .Some(Binding.Scalar { text, quoted }) {
+        if resolve_chain_top(toks, bindings, chain.0, chain.1) is .Some(Binding.Scalar { text, quoted }) {
             return .Some((text, quoted))
         }
     }
@@ -706,7 +720,7 @@ priv fn holds_everywhere(toks: Vec<Tok>, bindings: std.Map<str, Binding>, i: u64
         return false
     }
     if parse_member_chain(toks, i, toks.len()) is .Some(chain) && is_value_end(toks[chain.2]) {
-        if resolve_chain(toks, bindings, chain.0, chain.1, 0) is .Some(b) {
+        if resolve_chain_top(toks, bindings, chain.0, chain.1) is .Some(b) {
             return match b {
                 Binding.Scalar { text, quoted } => quoted && is_everywhere(text),
                 Binding.List { from, to } => list_holds_everywhere(toks, bindings, from, to),
@@ -768,7 +782,7 @@ priv enum PendingState {
     AfterForIf,
 }
 
-priv struct OpenResource { depth: u64, kind: str, line: u64, symbol: str, existing: bool, seen: Vec<str> }
+priv struct OpenResource { depth: u64, bracket_depth: u64, paren_depth: u64, kind: str, line: u64, symbol: str, existing: bool, seen: Vec<str> }
 priv struct PendingResource {
     base_brace: u64,
     base_bracket: u64,
@@ -871,7 +885,7 @@ priv fn eval_resource_prop(
             }
         }
     } else if rec_depth < 8 && parse_member_chain(toks, i + 2, toks.len()) is .Some(chain) && is_value_end(toks[chain.2]) {
-        if resolve_chain(toks, bindings, chain.0, chain.1, 0) is .Some(b) {
+        if resolve_chain_top(toks, bindings, chain.0, chain.1) is .Some(b) {
             match b {
                 Binding.Obj { from, to } => scan_resource_slice(file, toks, bindings, from, to, mut seen, mut out, rec_depth + 1),
                 Binding.List { from, to } => scan_resource_slice(file, toks, bindings, from, to, mut seen, mut out, rec_depth + 1),
@@ -947,7 +961,7 @@ priv fn advance_pending(
         let open_for = (p.state == PendingState.AfterForColon || p.state == PendingState.AfterForIf) && at_for
         if open_plain || open_for {
             out.resources.push(Resource { symbol: p.symbol.clone(), kind: bcloud.clean.one_line(p.kind), file: file.clone(), line: p.line, existing: p.existing })
-            res_stack.push(OpenResource { depth, kind: p.kind.clone(), line: p.line, symbol: p.symbol.clone(), existing: p.existing, seen: [] })
+            res_stack.push(OpenResource { depth, bracket_depth, paren_depth, kind: p.kind.clone(), line: p.line, symbol: p.symbol.clone(), existing: p.existing, seen: [] })
             return
         }
         pending = .Some(move p)
@@ -1040,6 +1054,13 @@ priv fn in_for_header_top(pending: Option<PendingResource>, depth: u64, bracket_
     false
 }
 
+priv fn at_resource_start(toks: Vec<Tok>, i: u64, fresh: bool, depth: u64, bracket_depth: u64, paren_depth: u64, res_stack: Vec<OpenResource>) -> bool {
+    if res_stack.len() == 0 { return fresh && depth == 0 && bracket_depth == 0 && paren_depth == 0 }
+    let top = res_stack[res_stack.len() - 1]
+    if depth != top.depth + 1 || bracket_depth != top.bracket_depth || paren_depth != top.paren_depth { return false }
+    fresh || (i > 0 && (is(toks[i - 1], .Punct, "{") || is(toks[i - 1], .Punct, ",")))
+}
+
 /// Reads one file into the report.
 pub fn scan_text(file: str, s: str, mut out: Report) {
     let all_ = lex(s)
@@ -1095,7 +1116,13 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
             i = statement_end(toks, i)
             continue
         }
-        if fresh && is(t, .Name, "resource") && toks[i + 1].kind == T.Name && toks[i + 2].kind == T.Text {
+        let res_start = at_resource_start(toks, i, fresh, depth, bracket_depth, paren_depth, res_stack)
+        if res_start && is(t, .Name, "resource") && toks[i + 1].kind == T.Name {
+            if toks[i + 2].kind != T.Text {
+                out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: t.line, name: "truncated declaration" })
+                i += 2
+                continue
+            }
             let full = toks[i + 2].text.clone()
             let top_level = res_stack.len() == 0
             if !toks[i + 2].fixed || !is_valid_resource_type(full, top_level) {
