@@ -455,7 +455,8 @@ test "bicep: QA audit regressions for syntax leaks, conditional bodies, loop lit
         "resource st 'qaSyntheticMarkerZq8123",
         "resource st 'qaSyntheticMarkerZq8123' = { name: 's' }\n",
         "resource qaSyntheticMarkerZq8123 'Microsoft.Storage/storageAccounts@2023-05-01'\n",
-        "resource parent 'Microsoft.Storage/storageAccounts@2023-05-01' = {\n  name: 'p'\n  properties: { minimumTlsVersion: 'TLS1_2', allowBlobPublicAccess: false, supportsHttpsTrafficOnly: true }\n  resource child 'qaSyntheticMarkerZq8123' = { name: 'c' }\n}\n",
+        "resource parent 'Microsoft.Storage/storageAccounts@2023-05-01' = {\n  name: 'p'\n  properties: { minimumTlsVersion: 'TLS1_2', allowBlobPublicAccess: false, supportsHttpsTrafficOnly: true }\n  resource child 'qaSyntheticMarkerZq8123 invalid' = { name: 'c' }\n}\n",
+        "resource parent 'Microsoft.Storage/storageAccounts@2023-05-01' = {\n  name: 'p'\n  properties: { minimumTlsVersion: 'TLS1_2', allowBlobPublicAccess: false, supportsHttpsTrafficOnly: true }\n  resource child 'qaSyntheticMarkerZq8123@' = { name: 'c' }\n}\n",
     ] {
         let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
         scan_text("bad.bicep", bad, mut r)
@@ -614,6 +615,198 @@ test "bicep: CLI and MCP cover all four QA audit repros" {
             assert r_js.code == 1 && r_js.out.contains("\"rule\":\"open-to-internet\"")
             let r_mcp = bcloud.mcp.handle(s, mcp_call) ?? ""
             assert r_mcp.contains("\"isError\":false") && r_mcp.contains("open-to-internet")
+        }
+    }
+}
+
+test "bicep: Cold Stress #2 regressions B1, B2, B3a, B3b" {
+    // B1: chained member-access var binding (cfg.network and a.b.c) + cycle safety.
+    let b1 = r#"
+var cfg = { network: 'Enabled' }
+var mode = cfg.network
+resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'st1'
+  properties: {
+    supportsHttpsTrafficOnly: true
+    minimumTlsVersion: 'TLS1_2'
+    allowBlobPublicAccess: false
+    publicNetworkAccess: mode
+  }
+}
+"#
+    std.test.assert_eq("B1 var member binding", found(b1), "public-network-access@10:publicNetworkAccess")
+
+    let b1_chain = r#"
+var root = { net: { access: { mode: 'Enabled' } } }
+var inner = root.net.access
+var mode = inner.mode
+var direct = root.net.access.mode
+var cycA = cycB.x
+var cycB = cycA.x
+var selfObj = { x: selfObj.x }
+var selfRef = selfObj.x
+resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'st1'
+  properties: {
+    supportsHttpsTrafficOnly: true
+    minimumTlsVersion: 'TLS1_2'
+    allowBlobPublicAccess: false
+    publicNetworkAccess: mode
+  }
+}
+resource st2 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'st2'
+  properties: {
+    supportsHttpsTrafficOnly: true
+    minimumTlsVersion: 'TLS1_2'
+    allowBlobPublicAccess: false
+    publicNetworkAccess: direct
+  }
+}
+resource st3 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'st3'
+  properties: {
+    supportsHttpsTrafficOnly: true
+    minimumTlsVersion: 'TLS1_2'
+    allowBlobPublicAccess: false
+    publicNetworkAccess: root.net.access.mode
+  }
+}
+resource stCyc 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'stCyc'
+  properties: {
+    supportsHttpsTrafficOnly: true
+    minimumTlsVersion: 'TLS1_2'
+    allowBlobPublicAccess: false
+    publicNetworkAccess: cycA
+  }
+}
+resource stSelf 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'stSelf'
+  properties: {
+    supportsHttpsTrafficOnly: true
+    minimumTlsVersion: 'TLS1_2'
+    allowBlobPublicAccess: false
+    publicNetworkAccess: selfRef
+  }
+}
+"#
+    std.test.assert_eq(
+        "B1 chained member access and cycles",
+        found(b1_chain),
+        "public-network-access@16:publicNetworkAccess public-network-access@25:publicNetworkAccess public-network-access@34:publicNetworkAccess",
+    )
+
+    // B2: valid nested child resource API-version inheritance.
+    let dns = r#"
+resource zone 'Microsoft.Network/dnsZones@2018-05-01' = {
+  name: 'example.org'
+  location: 'global'
+  resource record 'A' = {
+    name: 'www'
+    properties: { TTL: 300 }
+  }
+}
+"#
+    let r_dns = Report { files: 0, resources: [], findings: [], skipped: 0 }
+    scan_text("dns.bicep", dns, mut r_dns)
+    assert r_dns.findings.is_empty() && r_dns.resources.len() == 2
+    assert r_dns.resources[0].symbol == "zone" && r_dns.resources[0].kind == "Microsoft.Network/dnsZones"
+    assert r_dns.resources[1].symbol == "record" && r_dns.resources[1].kind == "A"
+
+    let nested_multi = r#"
+resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'st1'
+  properties: { supportsHttpsTrafficOnly: true, minimumTlsVersion: 'TLS1_2', allowBlobPublicAccess: false }
+  resource blobs 'blobServices' = {
+    name: 'default'
+    resource cont 'containers' = {
+      name: 'data'
+      properties: { publicAccess: 'Blob' }
+    }
+  }
+  resource directCont 'blobServices/containers' = {
+    name: 'default/logs'
+    properties: { publicAccess: 'None' }
+  }
+}
+"#
+    let r_multi = Report { files: 0, resources: [], findings: [], skipped: 0 }
+    scan_text("st.bicep", nested_multi, mut r_multi)
+    assert r_multi.resources.len() == 4
+    let multi_got = std.text.join(["${f.rule}@${f.line}:${f.name}" for f in r_multi.findings], " ")
+    std.test.assert_eq("nested child multi", multi_got, "public-blob-access@9:publicAccess")
+
+    // Top-level without @version and invalid child types must still fail with bicep-syntax.
+    for bad_type in [
+        "resource record 'A' = { name: 'www' }\n",
+        "resource zone 'Microsoft.Network/dnsZones@2018-05-01' = {\n  name: 'example.org'\n  resource bad '' = { name: 'x' }\n}\n",
+        "resource zone 'Microsoft.Network/dnsZones@2018-05-01' = {\n  name: 'example.org'\n  resource bad 'A B' = { name: 'x' }\n}\n",
+        "resource zone 'Microsoft.Network/dnsZones@2018-05-01' = {\n  name: 'example.org'\n  resource bad '/A' = { name: 'x' }\n}\n",
+        "resource zone 'Microsoft.Network/dnsZones@2018-05-01' = {\n  name: 'example.org'\n  resource bad 'A/' = { name: 'x' }\n}\n",
+        "resource zone 'Microsoft.Network/dnsZones@2018-05-01' = {\n  name: 'example.org'\n  resource bad 'A@' = { name: 'x' }\n}\n",
+    ] {
+        let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
+        scan_text("bad.bicep", bad_type, mut r)
+        let has_syntax = false
+        for f in r.findings { if f.rule == "bicep-syntax" && f.severity == Severity.High { has_syntax = true } }
+        assert has_syntax
+    }
+
+    // B3a & B3b: unexpected token before `=` and empty `if ()` condition (top-level and nested).
+    for bad_decl in [
+        "resource svc 'Microsoft.KeyVault/vaults@2023-07-01' unexpected = {}\n",
+        "resource svc 'Microsoft.KeyVault/vaults@2023-07-01' existing unexpected = {}\n",
+        "resource svc 'Microsoft.KeyVault/vaults@2023-07-01' = if () { name: 'v' }\n",
+        "resource svc 'Microsoft.KeyVault/vaults@2023-07-01' = if (\n  \n) { name: 'v' }\n",
+        "resource svc 'Microsoft.KeyVault/vaults@2023-07-01' = [for x in xs: if () { name: 'v' }]\n",
+        "resource zone 'Microsoft.Network/dnsZones@2018-05-01' = {\n  name: 'example.org'\n  resource record 'A' unexpected = { name: 'www' }\n}\n",
+        "resource zone 'Microsoft.Network/dnsZones@2018-05-01' = {\n  name: 'example.org'\n  resource record 'A' = if () { name: 'www' }\n}\n",
+    ] {
+        let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
+        scan_text("bad.bicep", bad_decl, mut r)
+        let has_syntax = false
+        for f in r.findings { if f.rule == "bicep-syntax" && f.severity == Severity.High { has_syntax = true } }
+        assert has_syntax
+    }
+
+    // E2E CLI text, CLI JSON, and MCP for B1, B2, B3a, B3b.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcloud-bicep-cs2-")?
+        defer tmp.close()?
+        let s = bcloud.app.Settings { root: tmp.path() }
+        let mcp_call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_bicep_audit","arguments":{"dir":"."}}}"#
+
+        // B1
+        std.sys.write_text(tmp.join("main.bicep")?, b1)?
+        let b1_txt = bcloud.app.run(s, ["bicep", "audit", "."])
+        assert b1_txt.code == 1 && b1_txt.out.contains("public-network-access")
+        let b1_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert b1_js.code == 1 && b1_js.out.contains("\"rule\":\"public-network-access\"")
+        let b1_mcp = bcloud.mcp.handle(s, mcp_call) ?? ""
+        assert b1_mcp.contains("\"isError\":false") && b1_mcp.contains("public-network-access")
+
+        // B2
+        std.sys.write_text(tmp.join("main.bicep")?, dns)?
+        let b2_txt = bcloud.app.run(s, ["bicep", "audit", "."])
+        assert b2_txt.code == 0 && b2_txt.out.contains("2 resources")
+        let b2_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert b2_js.code == 0 && b2_js.out.contains("\"findings\":[]") && b2_js.out.contains("\"symbol\":\"record\"") && b2_js.out.contains("\"symbol\":\"zone\"")
+        let b2_mcp = bcloud.mcp.handle(s, mcp_call) ?? ""
+        assert b2_mcp.contains("\"isError\":false") && b2_mcp.contains("\\\"findings\\\":[]") && b2_mcp.contains("\\\"symbol\\\":\\\"record\\\"")
+
+        // B3a & B3b
+        for b3 in [
+            "resource svc 'Microsoft.KeyVault/vaults@2023-07-01' unexpected = {}\n",
+            "resource svc 'Microsoft.KeyVault/vaults@2023-07-01' = if () { name: 'v' }\n",
+        ] {
+            std.sys.write_text(tmp.join("main.bicep")?, b3)?
+            let b3_txt = bcloud.app.run(s, ["bicep", "audit", "."])
+            assert b3_txt.code == 1 && b3_txt.out.contains("bicep-syntax")
+            let b3_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+            assert b3_js.code == 1 && b3_js.out.contains("\"rule\":\"bicep-syntax\"")
+            let b3_mcp = bcloud.mcp.handle(s, mcp_call) ?? ""
+            assert b3_mcp.contains("\"isError\":false") && b3_mcp.contains("bicep-syntax")
         }
     }
 }

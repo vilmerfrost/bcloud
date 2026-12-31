@@ -309,8 +309,23 @@ priv fn is_value_end(t: Tok) -> bool { t.kind == T.Newline || is(t, .Punct, ",")
 priv enum Binding {
     Scalar { text: str, quoted: bool },
     Alias { target: str },
+    Member { root: str, fields: Vec<str> },
     Obj { from: u64, to: u64 },
     List { from: u64, to: u64 },
+}
+
+priv fn parse_member_chain(toks: Vec<Tok>, start: u64, limit: u64) -> Option<(str, Vec<str>, u64)> {
+    if start + 2 >= limit || toks[start].kind != T.Name || !is(toks[start + 1], .Punct, ".") || toks[start + 2].kind != T.Name {
+        return .None
+    }
+    let fields: Vec<str> = []
+    let cur = start + 1
+    while cur + 1 < limit && is(toks[cur], .Punct, ".") && toks[cur + 1].kind == T.Name {
+        fields.push(toks[cur + 1].text.clone())
+        cur += 2
+    }
+    if fields.len() == 0 { return .None }
+    .Some((toks[start].text.clone(), fields, cur))
 }
 
 priv fn find_eq_in(toks: Vec<Tok>, from: u64, end: u64) -> Option<u64> {
@@ -367,6 +382,8 @@ priv fn collect_bindings(toks: Vec<Tok>) -> std.Map<str, Binding> {
                         } else {
                             map.insert(move name, Binding.Alias { target: v.text.clone() })
                         }
+                    } else if parse_member_chain(toks, v_idx, toks.len()) is .Some(chain) && toks[chain.2].kind == T.Newline {
+                        map.insert(move name, Binding.Member { root: chain.0, fields: chain.1 })
                     } else if is(v, .Punct, "{") {
                         let close = match_bracket(toks, v_idx, "{", "}")
                         if close > v_idx && toks[close + 1].kind == T.Newline {
@@ -386,52 +403,100 @@ priv fn collect_bindings(toks: Vec<Tok>) -> std.Map<str, Binding> {
     map
 }
 
-priv fn resolve_binding(bindings: std.Map<str, Binding>, name: str) -> Option<Binding> {
-    let cur = name.clone()
-    for _ in 0u64..8 {
-        let .Some(b) = bindings.lookup(cur) else { return .None }
-        match b {
-            Binding.Alias { target } => { cur = target }
-            other => return .Some(other),
-        }
-    }
-    .None
-}
-
-priv fn resolve_scalar_name(bindings: std.Map<str, Binding>, name: str) -> Option<(str, bool)> {
-    let small = bcloud.names.lower(name)
-    if small == "true" || small == "false" { return .Some((name.clone(), false)) }
-    if resolve_binding(bindings, name) is .Some(Binding.Scalar { text, quoted }) { return .Some((text, quoted)) }
-    .None
-}
-
-priv fn resolve_member(toks: Vec<Tok>, bindings: std.Map<str, Binding>, obj_name: str, field_name: str) -> Option<(str, bool)> {
-    let .Some(Binding.Obj { from, to }) = resolve_binding(bindings, obj_name) else { return .None }
+priv fn lookup_obj_field(toks: Vec<Tok>, from: u64, to: u64, field_name: str) -> Option<Binding> {
     let k = from + 1
     let d: u64 = 0
-    while k + 3 < to {
+    while k + 2 < to {
         let t = toks[k]
         if t.kind == T.Punct {
             if t.text == "{" || t.text == "[" || t.text == "(" { d += 1; k += 1; continue }
             if (t.text == "}" || t.text == "]" || t.text == ")") && d > 0 { d -= 1; k += 1; continue }
         }
         if d == 0 && (t.kind == T.Name || t.kind == T.Text) && t.text == field_name && is(toks[k + 1], .Punct, ":") {
-            let v = toks[k + 2]
-            if v.kind == T.Text && v.fixed && is_value_end(toks[k + 3]) { return .Some((v.text.clone(), true)) }
-            if v.kind == T.Name && is_value_end(toks[k + 3]) { return resolve_scalar_name(bindings, v.text) }
+            let val_i = k + 2
+            while val_i < to && toks[val_i].kind == T.Newline { val_i += 1 }
+            if val_i >= to { return .None }
+            let v = toks[val_i]
+            if v.kind == T.Text && v.fixed && val_i + 1 < to && is_value_end(toks[val_i + 1]) {
+                return .Some(Binding.Scalar { text: v.text.clone(), quoted: true })
+            }
+            if v.kind == T.Name && val_i + 1 < to && is_value_end(toks[val_i + 1]) {
+                let small = bcloud.names.lower(v.text)
+                if small == "true" || small == "false" { return .Some(Binding.Scalar { text: v.text.clone(), quoted: false }) }
+                return .Some(Binding.Alias { target: v.text.clone() })
+            }
+            if parse_member_chain(toks, val_i, to) is .Some(chain) && chain.2 < to && is_value_end(toks[chain.2]) {
+                return .Some(Binding.Member { root: chain.0, fields: chain.1 })
+            }
+            if is(v, .Punct, "{") {
+                let close = match_bracket(toks, val_i, "{", "}")
+                if close > val_i && close + 1 < to && is_value_end(toks[close + 1]) {
+                    return .Some(Binding.Obj { from: val_i, to: close + 1 })
+                }
+            }
+            if is(v, .Punct, "[") {
+                let close = match_bracket(toks, val_i, "[", "]")
+                if close > val_i && close + 1 < to && is_value_end(toks[close + 1]) {
+                    return .Some(Binding.List { from: val_i, to: close + 1 })
+                }
+            }
+            return .None
         }
         k += 1
     }
     .None
 }
 
-/// Resolves a direct literal, scalar `var`/`param` reference, or `obj.field` access at `val_i`.
+priv fn resolve_value(toks: Vec<Tok>, bindings: std.Map<str, Binding>, move b: Binding, depth: u64) -> Option<Binding> {
+    if depth >= 8 { return .None }
+    match b {
+        Binding.Alias { target } => resolve_name(toks, bindings, target, depth + 1),
+        Binding.Member { root, fields } => resolve_chain(toks, bindings, root, fields, depth + 1),
+        other => .Some(other),
+    }
+}
+
+priv fn resolve_name(toks: Vec<Tok>, bindings: std.Map<str, Binding>, name: str, depth: u64) -> Option<Binding> {
+    if depth >= 8 { return .None }
+    let .Some(b) = bindings.lookup(name) else { return .None }
+    resolve_value(toks, bindings, move b, depth)
+}
+
+priv fn resolve_chain(toks: Vec<Tok>, bindings: std.Map<str, Binding>, root: str, fields: Vec<str>, depth: u64) -> Option<Binding> {
+    if depth >= 8 || fields.len() == 0 || fields.len() > 8 { return .None }
+    let .Some(cur) = resolve_name(toks, bindings, root, depth) else { return .None }
+    let step = depth
+    for field in fields {
+        if step >= 8 { return .None }
+        let Binding.Obj { from, to } = cur else { return .None }
+        let .Some(next) = lookup_obj_field(toks, from, to, field) else { return .None }
+        step += 1
+        let .Some(resolved) = resolve_value(toks, bindings, move next, step) else { return .None }
+        cur = resolved
+    }
+    .Some(cur)
+}
+
+priv fn resolve_binding(toks: Vec<Tok>, bindings: std.Map<str, Binding>, name: str) -> Option<Binding> {
+    resolve_name(toks, bindings, name, 0)
+}
+
+priv fn resolve_scalar_name(toks: Vec<Tok>, bindings: std.Map<str, Binding>, name: str) -> Option<(str, bool)> {
+    let small = bcloud.names.lower(name)
+    if small == "true" || small == "false" { return .Some((name.clone(), false)) }
+    if resolve_binding(toks, bindings, name) is .Some(Binding.Scalar { text, quoted }) { return .Some((text, quoted)) }
+    .None
+}
+
+/// Resolves a direct literal, scalar `var`/`param` reference, or chained `a.b.c` member access at `val_i`.
 priv fn resolve_scalar_at(toks: Vec<Tok>, bindings: std.Map<str, Binding>, val_i: u64) -> Option<(str, bool)> {
     let v = toks[val_i]
     if v.kind == T.Text && v.fixed && !is(toks[val_i + 1], .Punct, "?") { return .Some((v.text.clone(), true)) }
-    if v.kind == T.Name && is_value_end(toks[val_i + 1]) { return resolve_scalar_name(bindings, v.text) }
-    if v.kind == T.Name && is(toks[val_i + 1], .Punct, ".") && toks[val_i + 2].kind == T.Name && is_value_end(toks[val_i + 3]) {
-        return resolve_member(toks, bindings, v.text, toks[val_i + 2].text)
+    if v.kind == T.Name && is_value_end(toks[val_i + 1]) { return resolve_scalar_name(toks, bindings, v.text) }
+    if parse_member_chain(toks, val_i, toks.len()) is .Some(chain) && is_value_end(toks[chain.2]) {
+        if resolve_chain(toks, bindings, chain.0, chain.1, 0) is .Some(Binding.Scalar { text, quoted }) {
+            return .Some((text, quoted))
+        }
     }
     .None
 }
@@ -459,23 +524,31 @@ priv fn is_type_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '.' || 
 priv fn is_ver_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' }
 
 priv fn is_valid_resource_type(full: str, top_level: bool) -> bool {
+    if full.len() == 0 { return false }
     let at_pos = std.text.find_byte_in(full, 0, full.len(), '@')
-    if at_pos == 0 || at_pos + 1 >= full.len() { return false }
+    let has_at = at_pos < full.len()
+    if top_level && !has_at { return false }
+    if has_at && (at_pos == 0 || at_pos + 1 >= full.len()) { return false }
+    let type_end = if has_at { at_pos } else { full.len() }
     let has_slash = false
     let prev: u8 = 0
-    for i in 0..at_pos {
+    for i in 0..type_end {
         let b = full.byte(i)
         if !is_type_byte(b) { return false }
+        if (i == 0 || prev == '/') && !std.text.is_ascii_alnum(b) { return false }
         if b == '/' {
-            if i == 0 || i + 1 == at_pos || prev == '/' { return false }
+            if i == 0 || i + 1 == type_end || prev == '/' || prev == '.' { return false }
             has_slash = true
         }
         if b == '.' && prev == '.' { return false }
         prev = b
     }
+    if prev == '.' { return false }
     if top_level && !has_slash { return false }
-    for i in at_pos + 1..full.len() {
-        if !is_ver_byte(full.byte(i)) { return false }
+    if has_at {
+        for i in at_pos + 1..full.len() {
+            if !is_ver_byte(full.byte(i)) { return false }
+        }
     }
     true
 }
@@ -485,6 +558,8 @@ priv fn check_if_body(toks: Vec<Tok>, if_idx: u64, limit: u64, line: u64) -> u64
     if lp >= limit || !is(toks[lp], .Punct, "(") { fail SyntaxErr { line, why: "truncated declaration" } }
     let rp = match_bracket(toks, lp, "(", ")")
     if rp <= lp || rp >= limit { fail SyntaxErr { line, why: "truncated declaration" } }
+    let cond = skip_lines(toks, lp + 1)
+    if cond >= rp { fail SyntaxErr { line, why: "empty condition in if expression" } }
     let body = skip_lines(toks, rp + 1)
     if body >= limit || !is(toks[body], .Punct, "{") { fail SyntaxErr { line, why: "truncated declaration" } }
     body
@@ -558,10 +633,18 @@ priv fn check_top_level_syntax(toks: Vec<Tok>) -> Option<SyntaxErr> {
             if after >= real_len || starts_decl(toks, after) { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
         } else if bcloud.names.one_of(t.text, ["resource", "module", "test"]) {
             if i + 2 >= end || toks[i + 1].kind != T.Name || toks[i + 2].kind != T.Text { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
-            if t.text == "resource" && (!toks[i + 2].fixed || !is_valid_resource_type(toks[i + 2].text, true)) {
-                return .Some(SyntaxErr { line: t.line, why: "invalid resource type" })
+            let eq: u64 = 0
+            if t.text == "resource" {
+                if !toks[i + 2].fixed || !is_valid_resource_type(toks[i + 2].text, true) {
+                    return .Some(SyntaxErr { line: t.line, why: "invalid resource type" })
+                }
+                if i + 3 < end && is(toks[i + 3], .Punct, "=") { eq = i + 3 }
+                else if i + 4 < end && is(toks[i + 3], .Name, "existing") && is(toks[i + 4], .Punct, "=") { eq = i + 4 }
+                else { return .Some(SyntaxErr { line: t.line, why: "invalid resource declaration" }) }
+            } else {
+                let .Some(found_eq) = find_eq_in(toks, i + 3, end) else { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+                eq = found_eq
             }
-            let .Some(eq) = find_eq_in(toks, i + 3, end) else { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
             let after = skip_lines(toks, eq + 1)
             if after >= real_len || starts_decl(toks, after) { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
             if t.text == "resource" {
@@ -603,7 +686,7 @@ priv fn list_holds_everywhere(toks: Vec<Tok>, bindings: std.Map<str, Binding>, f
         else if is(t, .Punct, "]") { depth -= 1; if depth == 0 { break } }
         else if depth == 1 && t.kind == T.Text && t.fixed && is_everywhere(t.text) { hit = true }
         else if depth == 1 && t.kind == T.Name && (k >= to || toks[k].kind == T.Newline || is(toks[k], .Punct, ",") || is(toks[k], .Punct, "]")) {
-            if resolve_scalar_name(bindings, t.text) is .Some(val) && val.1 && is_everywhere(val.0) { hit = true }
+            if resolve_scalar_name(toks, bindings, t.text) is .Some(val) && val.1 && is_everywhere(val.0) { hit = true }
         }
     }
     hit
@@ -613,7 +696,7 @@ priv fn list_holds_everywhere(toks: Vec<Tok>, bindings: std.Map<str, Binding>, f
 priv fn holds_everywhere(toks: Vec<Tok>, bindings: std.Map<str, Binding>, i: u64, mut end: u64) -> bool {
     if toks[i].kind == T.Text { return toks[i].fixed && is_everywhere(toks[i].text) }
     if toks[i].kind == T.Name && is_value_end(toks[i + 1]) {
-        if resolve_binding(bindings, toks[i].text) is .Some(b) {
+        if resolve_binding(toks, bindings, toks[i].text) is .Some(b) {
             return match b {
                 Binding.Scalar { text, quoted } => quoted && is_everywhere(text),
                 Binding.List { from, to } => list_holds_everywhere(toks, bindings, from, to),
@@ -622,8 +705,14 @@ priv fn holds_everywhere(toks: Vec<Tok>, bindings: std.Map<str, Binding>, i: u64
         }
         return false
     }
-    if toks[i].kind == T.Name && is(toks[i + 1], .Punct, ".") && toks[i + 2].kind == T.Name && is_value_end(toks[i + 3]) {
-        if resolve_member(toks, bindings, toks[i].text, toks[i + 2].text) is .Some(val) { return val.1 && is_everywhere(val.0) }
+    if parse_member_chain(toks, i, toks.len()) is .Some(chain) && is_value_end(toks[chain.2]) {
+        if resolve_chain(toks, bindings, chain.0, chain.1, 0) is .Some(b) {
+            return match b {
+                Binding.Scalar { text, quoted } => quoted && is_everywhere(text),
+                Binding.List { from, to } => list_holds_everywhere(toks, bindings, from, to),
+                _ => false,
+            }
+        }
         return false
     }
     if !is(toks[i], .Punct, "[") { return false }
@@ -637,7 +726,7 @@ priv fn holds_everywhere(toks: Vec<Tok>, bindings: std.Map<str, Binding>, i: u64
         else if is(t, .Punct, "]") { depth -= 1; if depth == 0 { break } }
         else if depth == 1 && t.kind == T.Text && t.fixed && is_everywhere(t.text) { hit = true }
         else if depth == 1 && t.kind == T.Name && (toks[end].kind == T.Newline || is(toks[end], .Punct, ",") || is(toks[end], .Punct, "]")) {
-            if resolve_scalar_name(bindings, t.text) is .Some(val) && val.1 && is_everywhere(val.0) { hit = true }
+            if resolve_scalar_name(toks, bindings, t.text) is .Some(val) && val.1 && is_everywhere(val.0) { hit = true }
         }
     }
     hit
@@ -690,6 +779,7 @@ priv struct PendingResource {
     existing: bool,
     state: PendingState,
     if_opened_paren: bool = false,
+    if_has_cond: bool = false,
 }
 
 priv fn in_active_resource(stack: Vec<OpenResource>) -> bool {
@@ -735,7 +825,7 @@ priv fn scan_list_var_elements(
             else if t.text == "(" { paren += 1 }
             else if t.text == ")" { if paren > 0 { paren -= 1 } }
         } else if brack == 1 && brace == 0 && paren == 0 && t.kind == T.Name && k > from && is_list_elem_prev(toks[k - 1]) && is_list_elem_next(toks[k + 1]) {
-            if resolve_binding(bindings, t.text) is .Some(b) {
+            if resolve_binding(toks, bindings, t.text) is .Some(b) {
                 match b {
                     Binding.Obj { from: b_from, to: b_to } => scan_resource_slice(file, toks, bindings, b_from, b_to, mut seen, mut out, rec_depth + 1),
                     Binding.List { from: b_from, to: b_to } => scan_resource_slice(file, toks, bindings, b_from, b_to, mut seen, mut out, rec_depth + 1),
@@ -773,7 +863,15 @@ priv fn eval_resource_prop(
         }
     }
     if rec_depth < 8 && v.kind == T.Name && is_value_end(toks[i + 3]) {
-        if resolve_binding(bindings, v.text) is .Some(b) {
+        if resolve_binding(toks, bindings, v.text) is .Some(b) {
+            match b {
+                Binding.Obj { from, to } => scan_resource_slice(file, toks, bindings, from, to, mut seen, mut out, rec_depth + 1),
+                Binding.List { from, to } => scan_resource_slice(file, toks, bindings, from, to, mut seen, mut out, rec_depth + 1),
+                _ => (),
+            }
+        }
+    } else if rec_depth < 8 && parse_member_chain(toks, i + 2, toks.len()) is .Some(chain) && is_value_end(toks[chain.2]) {
+        if resolve_chain(toks, bindings, chain.0, chain.1, 0) is .Some(b) {
             match b {
                 Binding.Obj { from, to } => scan_resource_slice(file, toks, bindings, from, to, mut seen, mut out, rec_depth + 1),
                 Binding.List { from, to } => scan_resource_slice(file, toks, bindings, from, to, mut seen, mut out, rec_depth + 1),
@@ -806,7 +904,7 @@ priv fn scan_resource_slice(
         if (t.kind == T.Name || t.kind == T.Text) && is(toks[k + 1], .Punct, ":") {
             eval_resource_prop(file, toks, bindings, k, mut blocks, mut sources_end, mut seen, mut out, rec_depth)
             let v = toks[k + 2]
-            if v.kind == T.Name && is(toks[k + 3], .Punct, ".") && toks[k + 4].kind == T.Name && is_value_end(toks[k + 5]) { k += 5; continue }
+            if parse_member_chain(toks, k + 2, toks.len()) is .Some(chain) && is_value_end(toks[chain.2]) { k = chain.2; continue }
             if !(v.kind == T.Punct) && v.kind != T.Newline { k += 3; continue }
             k += 2
             continue
@@ -858,13 +956,31 @@ priv fn advance_pending(
     if p.state == PendingState.WaitEq {
         if is(t, .Punct, "=") && at_base { p.state = PendingState.WaitStart; pending = .Some(move p); return }
     } else if p.state == PendingState.WaitStart {
-        if is(t, .Name, "if") && at_base { p.state = PendingState.InIfHeader; p.if_opened_paren = false; pending = .Some(move p); return }
+        if is(t, .Name, "if") && at_base { p.state = PendingState.InIfHeader; p.if_opened_paren = false; p.if_has_cond = false; pending = .Some(move p); return }
         if is(t, .Punct, "[") && at_base { p.state = PendingState.InForHeader; pending = .Some(move p); return }
+        if at_base && t.kind != T.Newline {
+            out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: p.line, name: "truncated declaration" })
+            return
+        }
     } else if p.state == PendingState.InIfHeader {
-        if is(t, .Punct, "(") && !p.if_opened_paren && at_base { p.if_opened_paren = true; pending = .Some(move p); return }
+        if is(t, .Punct, "(") && !p.if_opened_paren && at_base { p.if_opened_paren = true; p.if_has_cond = false; pending = .Some(move p); return }
+        if !p.if_opened_paren && at_base && t.kind != T.Newline {
+            out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: p.line, name: "truncated declaration" })
+            return
+        }
         if is(t, .Punct, ")") && p.if_opened_paren && depth == p.base_brace && bracket_depth == p.base_bracket && paren_depth == p.base_paren + 1 {
+            if !p.if_has_cond {
+                out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: p.line, name: "empty condition in if expression" })
+                return
+            }
             p.state = PendingState.AfterIf
             pending = .Some(move p)
+            return
+        }
+        if p.if_opened_paren && t.kind != T.Newline { p.if_has_cond = true }
+    } else if p.state == PendingState.AfterIf {
+        if at_base && t.kind != T.Newline {
+            out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: p.line, name: "truncated declaration" })
             return
         }
     } else if p.state == PendingState.InForHeader {
@@ -881,18 +997,23 @@ priv fn advance_pending(
             return
         }
     } else if p.state == PendingState.AfterForColon {
-        if is(t, .Name, "if") && at_for { p.state = PendingState.InForIfHeader; p.if_opened_paren = false; pending = .Some(move p); return }
+        if is(t, .Name, "if") && at_for { p.state = PendingState.InForIfHeader; p.if_opened_paren = false; p.if_has_cond = false; pending = .Some(move p); return }
         if is(t, .Punct, "]") && at_for {
             out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: p.line, name: "truncated declaration" })
             return
         }
     } else if p.state == PendingState.InForIfHeader {
-        if is(t, .Punct, "(") && !p.if_opened_paren && at_for { p.if_opened_paren = true; pending = .Some(move p); return }
+        if is(t, .Punct, "(") && !p.if_opened_paren && at_for { p.if_opened_paren = true; p.if_has_cond = false; pending = .Some(move p); return }
         if is(t, .Punct, ")") && p.if_opened_paren && depth == p.base_brace && bracket_depth == p.base_bracket + 1 && paren_depth == p.base_paren + 1 {
+            if !p.if_has_cond {
+                out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: p.line, name: "empty condition in if expression" })
+                return
+            }
             p.state = PendingState.AfterForIf
             pending = .Some(move p)
             return
         }
+        if p.if_opened_paren && t.kind != T.Newline { p.if_has_cond = true }
         if is(t, .Punct, "]") && at_for {
             out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: p.line, name: "truncated declaration" })
             return
@@ -976,18 +1097,29 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
         }
         if fresh && is(t, .Name, "resource") && toks[i + 1].kind == T.Name && toks[i + 2].kind == T.Text {
             let full = toks[i + 2].text.clone()
-            if !toks[i + 2].fixed || !is_valid_resource_type(full, depth == 0) {
+            let top_level = res_stack.len() == 0
+            if !toks[i + 2].fixed || !is_valid_resource_type(full, top_level) {
                 out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: t.line, name: "invalid resource type" })
                 i += 3
                 continue
             }
+            let existing = false
+            let eq_idx = i + 3
+            if is(toks[i + 3], .Name, "existing") {
+                existing = true
+                eq_idx = i + 4
+            }
+            if !is(toks[eq_idx], .Punct, "=") {
+                out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: t.line, name: "invalid resource declaration" })
+                i += 3
+                continue
+            }
             let kind = full[0..std.text.find_byte_in(full, 0, full.len(), '@')].clone()
-            let existing = is(toks[i + 4], .Name, "existing") || is(toks[i + 3], .Name, "existing")
             pending = .Some(PendingResource {
                 base_brace: depth, base_bracket: bracket_depth, base_paren: paren_depth,
                 kind, line: t.line, symbol: toks[i + 1].text.clone(), existing, state: PendingState.WaitEq,
             })
-            i += 3
+            i = eq_idx
             continue
         }
         if fresh && depth == 0 && (is(t, .Name, "param") || is(t, .Name, "var") || is(t, .Name, "output")) && toks[i + 1].kind == T.Name {
@@ -1027,7 +1159,7 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
                 let top = res_stack.len() - 1
                 eval_resource_prop(file, toks, bindings, i, mut blocks, mut sources_end, mut res_stack[top].seen, mut out, 0)
             }
-            if v.kind == T.Name && is(toks[i + 3], .Punct, ".") && toks[i + 4].kind == T.Name && is_value_end(toks[i + 5]) { i += 5; continue }
+            if parse_member_chain(toks, i + 2, toks.len()) is .Some(chain) && is_value_end(toks[chain.2]) { i = chain.2; continue }
             if !(v.kind == T.Punct) && v.kind != T.Newline { i += 3; continue }
             i += 2
             continue

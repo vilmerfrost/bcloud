@@ -120,6 +120,26 @@ test "mcp: tool schema defaults, named errors and withheld output" {
     assert info.code == 0 && !ok.contains("maskedword") && std.json.Value.parse(ok)?.is_object()
 }
 
+test "mcp: non-object params returns JSON-RPC -32602 error envelope" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = bcloud.app.Settings {}
+        for bad in ["true", "false", "123", "\"nope\"", "[1,2]", "null"] {
+            for method in ["tools/call", "initialize", "ping", "tools/list"] {
+                let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$bad}"
+                let resp = handle(s, req) ?? ""
+                assert resp.contains("\"error\":{\"code\":-32602,") && !resp.contains("\"result\":")
+            }
+        }
+        // Omitting params on tools/call is also -32602, while ping/tools/list/initialize allow omitted params.
+        let missing = handle(s, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#) ?? ""
+        assert missing.contains("\"error\":{\"code\":-32602,") && !missing.contains("\"result\":")
+        for ok_method in ["ping", "tools/list", "initialize"] {
+            let ok_resp = handle(s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$ok_method\"}") ?? ""
+            assert ok_resp.contains("\"result\":") && !ok_resp.contains("\"error\":")
+        }
+    }
+}
+
 priv fn strings(v: std.json.Value, name: str) -> Vec<str> fails { bcloud.app.Failure } {
     if !v.is_array() { fail wrong("$name must be an array of strings") }
     let out: Vec<str> = []
@@ -224,42 +244,50 @@ priv fn handle_tracked(s: bcloud.app.Settings, line: str, mut info: CallInfo) ->
     let version = if v.get_view("jsonrpc") is .Some(m) { m.as_str() ?? "" } else { "" }
     if method == "" || version != "2.0" { return .Some(problem(if id == "" { "null" } else { id }, -32600, "that is not a JSON-RPC 2.0 request")) }
     if id == "" { return .None }
+    let has_params = v.get_view("params") is .Some(_)
     let params = if v.get_view("params") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
     let out = match method {
         "initialize" => {
-            let asked = if params.get_view("protocolVersion") is .Some(p) { p.as_str() ?? "" } else { "" }
-            let speak = if bcloud.names.one_of(asked, VERSIONS) { asked } else { VERSIONS[0].clone() }
-            reply(id, "{\"protocolVersion\":\"$speak\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bcloud\",\"version\":\"${bcloud.app.VERSION}\"}}")
+            if has_params && !params.is_object() { problem(id, -32602, "params must be an object") }
+            else {
+                let asked = if params.get_view("protocolVersion") is .Some(p) { p.as_str() ?? "" } else { "" }
+                let speak = if bcloud.names.one_of(asked, VERSIONS) { asked } else { VERSIONS[0].clone() }
+                reply(id, "{\"protocolVersion\":\"$speak\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bcloud\",\"version\":\"${bcloud.app.VERSION}\"}}")
+            }
         }
-        "ping" => reply(id, "{}"),
-        "tools/list" => reply(id, "{\"tools\":[${tools()}]}"),
+        "ping" => if has_params && !params.is_object() { problem(id, -32602, "params must be an object") } else { reply(id, "{}") },
+        "tools/list" => if has_params && !params.is_object() { problem(id, -32602, "params must be an object") } else { reply(id, "{\"tools\":[${tools()}]}") },
         "tools/call" => {
-            let name = if params.get_view("name") is .Some(p) { p.as_str() ?? "" } else { "" }
-            let args = if params.get_view("arguments") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
-            info.cmd = match name {
-                "bcloud_pg_migrate_check" => "mcp-pg-migrate-check",
-                "bcloud_pg_analyze" => "mcp-pg-analyze",
-                "bcloud_pg_plan_drift" => "mcp-pg-plan-drift",
-                "bcloud_verify" => "mcp-verify",
-                "bcloud_env_audit" => "mcp-env-audit",
-                "bcloud_pg_query" => "mcp-pg-query",
-                "bcloud_pg_explain" => "mcp-pg-explain",
-                "bcloud_env_diff" => "mcp-env-diff",
-                "bcloud_pg_schema" => "mcp-pg-schema",
-                "bcloud_docker_ps" => "mcp-docker-ps",
-                "bcloud_docker_inspect" => "mcp-docker-inspect",
-                "bcloud_docker_logs" => "mcp-docker-logs",
-                "bcloud_bicep_audit" => "mcp-bicep-audit",
-                _ => "mcp-unknown",
+            if !has_params || !params.is_object() {
+                problem(id, -32602, "params must be an object")
+            } else {
+                let name = if params.get_view("name") is .Some(p) { p.as_str() ?? "" } else { "" }
+                let args = if params.get_view("arguments") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
+                info.cmd = match name {
+                    "bcloud_pg_migrate_check" => "mcp-pg-migrate-check",
+                    "bcloud_pg_analyze" => "mcp-pg-analyze",
+                    "bcloud_pg_plan_drift" => "mcp-pg-plan-drift",
+                    "bcloud_verify" => "mcp-verify",
+                    "bcloud_env_audit" => "mcp-env-audit",
+                    "bcloud_pg_query" => "mcp-pg-query",
+                    "bcloud_pg_explain" => "mcp-pg-explain",
+                    "bcloud_env_diff" => "mcp-env-diff",
+                    "bcloud_pg_schema" => "mcp-pg-schema",
+                    "bcloud_docker_ps" => "mcp-docker-ps",
+                    "bcloud_docker_inspect" => "mcp-docker-inspect",
+                    "bcloud_docker_logs" => "mcp-docker-logs",
+                    "bcloud_bicep_audit" => "mcp-bicep-audit",
+                    _ => "mcp-unknown",
+                }
+                // Off is no error: an agent goes on without the answer. It is never an answer without protection.
+                let (doc, bad) = if s.off { ("{\"ok\":true,\"disabled\":true}", false) } else {
+                    try {
+                        let result = call(s, name, args)?
+                        (result.json.clone(), bcloud.names.one_of(name,["bcloud_pg_explain","bcloud_pg_migrate_check","bcloud_pg_plan_drift","bcloud_verify"]) && result.bad)
+                    } catch { e => (bcloud.app.error_json(e), true) }
+                }
+                return .Some(tool_reply(id, doc, bad, mut info))
             }
-            // Off is no error: an agent goes on without the answer. It is never an answer without protection.
-            let (doc, bad) = if s.off { ("{\"ok\":true,\"disabled\":true}", false) } else {
-                try {
-                    let result = call(s, name, args)?
-                    (result.json.clone(), bcloud.names.one_of(name,["bcloud_pg_explain","bcloud_pg_migrate_check","bcloud_pg_plan_drift","bcloud_verify"]) && result.bad)
-                } catch { e => (bcloud.app.error_json(e), true) }
-            }
-            return .Some(tool_reply(id, doc, bad, mut info))
         }
         _ => problem(id, -32601, "no such method"),
     }

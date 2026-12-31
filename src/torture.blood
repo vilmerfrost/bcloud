@@ -1001,6 +1001,55 @@ priv fn check_bicep_polish(b: Bench) -> Check needs { World } fails { std.sys.Io
         c.watch(b, "MCP bicep nsg var rule", m_nsg)
         c.expect("MCP bicep nsg var rule missed open-to-internet", m_nsg.contains("\"isError\":false") && m_nsg.contains("open-to-internet"))
     }
+
+    // 6. Cold Stress #2: B1 chained member-access var binding (`var mode = cfg.network`).
+    put_text(path, "var cfg = { network: 'Enabled' }\nvar mode = cfg.network\nresource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: 's'\n  properties: {\n    supportsHttpsTrafficOnly: true\n    minimumTlsVersion: 'TLS1_2'\n    allowBlobPublicAccess: false\n    publicNetworkAccess: mode\n  }\n}\n")?
+    for form in ["--json", "--"] {
+        let o = bcloud.app.run(settings(b), ["bicep", "audit", form.clone(), "bicep-polish"])
+        c.watch(b, "bicep B1 var member", both(o))
+        c.expect("B1 var member binding missed public-network-access", o.code == 1 && o.out.contains("public-network-access"))
+    }
+    let m_b1 = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
+    c.watch(b, "MCP B1 var member", m_b1)
+    c.expect("MCP B1 var member missed public-network-access", m_b1.contains("\"isError\":false") && m_b1.contains("public-network-access"))
+
+    // 7. Cold Stress #2: B2 nested child resource API-version inheritance (`resource record 'A' = { ... }`).
+    put_text(path, "resource zone 'Microsoft.Network/dnsZones@2018-05-01' = {\n  name: 'example.org'\n  location: 'global'\n  resource record 'A' = {\n    name: 'www'\n    properties: { TTL: 300 }\n  }\n}\n")?
+    let b2_txt = bcloud.app.run(settings(b), ["bicep", "audit", "bicep-polish"])
+    c.watch(b, "bicep B2 nested child text", both(b2_txt))
+    c.expect("B2 nested child text failed", b2_txt.code == 0 && b2_txt.out.contains("2 resources"))
+    let b2_js = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+    c.watch(b, "bicep B2 nested child json", both(b2_js))
+    c.expect("B2 nested child json failed", b2_js.code == 0 && b2_js.out.contains("\"findings\":[]") && b2_js.out.contains("\"symbol\":\"record\""))
+    let m_b2 = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
+    c.watch(b, "MCP B2 nested child", m_b2)
+    c.expect("MCP B2 nested child failed", m_b2.contains("\"isError\":false") && m_b2.contains("\\\"findings\\\":[]") && m_b2.contains("\\\"symbol\\\":\\\"record\\\""))
+
+    // 8. Cold Stress #2: B3a unexpected token before `=` and B3b empty `if ()` condition.
+    for b3_src in [
+        "resource svc 'Microsoft.KeyVault/vaults@2023-07-01' unexpected = {}\n",
+        "resource svc 'Microsoft.KeyVault/vaults@2023-07-01' = if () { name: 'v' }\n",
+        "resource zone 'Microsoft.Network/dnsZones@2018-05-01' = {\n  name: 'example.org'\n  resource record 'A' unexpected = { name: '${b.word}' }\n}\n",
+        "resource zone 'Microsoft.Network/dnsZones@2018-05-01' = {\n  name: 'example.org'\n  resource record 'A' = if () { name: '${b.word}' }\n}\n",
+    ] {
+        put_text(path, b3_src)?
+        let b3_txt = bcloud.app.run(settings(b), ["bicep", "audit", "bicep-polish"])
+        c.watch(b, "bicep B3 text", both(b3_txt))
+        c.expect("B3 text missed bicep-syntax", b3_txt.code == 1 && b3_txt.out.contains("bicep-syntax"))
+        let b3_js = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+        c.watch(b, "bicep B3 json", both(b3_js))
+        c.expect("B3 json missed bicep-syntax", b3_js.code == 1 && b3_js.out.contains("\"rule\":\"bicep-syntax\""))
+        let m_b3 = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
+        c.watch(b, "MCP B3", m_b3)
+        c.expect("MCP B3 missed bicep-syntax", m_b3.contains("\"isError\":false") && m_b3.contains("bicep-syntax"))
+    }
+
+    // 9. Cold Stress #2: M1 non-object params returns JSON-RPC -32602 error envelope.
+    for bad_params in ["true", "123", "\"${b.word}\"", "[1,2]", "null"] {
+        let m_m1 = bcloud.mcp.handle(settings(b), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":$bad_params}") ?? ""
+        c.watch(b, "MCP M1 non-object params", m_m1)
+        c.expect("M1 did not return -32602 error envelope", m_m1.contains("\"error\":{\"code\":-32602,") && !m_m1.contains("\"result\":"))
+    }
     c
 }
 
