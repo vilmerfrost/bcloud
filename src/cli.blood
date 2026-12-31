@@ -52,7 +52,7 @@ const OTHER: str = r#"  bcloud env diff <a> <b>          keys missing from or ex
   bcloud docker ps [--all]         containers of the local daemon
   bcloud docker logs <container>   the end of a log, redacted   --tail N (default 200)
   bcloud docker inspect <container> mounts, ports, user, privileges and environment key names
-  bcloud bicep audit [dir]         secrets, public access, TLS, syntax diagnostics, resources and skipped paths
+  bcloud bicep audit [dir]         secrets, public access, TLS, syntax diagnostics, resources and skipped paths (exit 1 on high severity)
   bcloud verify --mode fixture     run deterministic built-in checks offline
   bcloud verify --mode dry-run [--target DSN|sql:FILE|env:FILE|bicep:DIR]   plan without connecting
   bcloud verify --mode remote --confirm-remote [--target DSN]   read-only PostgreSQL probe and rollback
@@ -62,8 +62,8 @@ const OTHER: str = r#"  bcloud env diff <a> <b>          keys missing from or ex
   --json                           JSON instead of text
   --root DIR                       the folder that no file may lead out of (default .)
 
-Exit status: 0 fine, 1 refused, failed or found something, 2 wrong usage.
-bcloud.toml in the root widens what is allowed. BCLOUD_OFF=1 disables inspections (0) and MCP tool calls. Torture checks still run.
+Exit status: 0 fine (or medium/low bicep findings only), 1 refused, failed or high-severity/audit findings, 2 wrong usage.
+bcloud.toml in the root widens what is allowed (loaded by env-audit without --require/--example, pg, docker and verify dry-run/remote). BCLOUD_OFF=1 disables inspections (0) and MCP tool calls. Torture checks still run.
 "#
 
 /// Command line arguments, held against the flags a command knows.

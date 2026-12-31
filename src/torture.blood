@@ -610,7 +610,12 @@ priv fn check_frames(b: Bench) -> Check needs { World } fails { std.os.Errno, st
         c.watch(b, "a broken message", a)
         c.expect("a broken message was not refused", a.contains("\"error\":{\"code\":-32"))
     }
-    for args in ["[]", "5", "{\"sql\":5}", "{\"sql\":\"SELECT 1\",\"sql\":\"DROP TABLE x\"}", "{\"sql\":\"SELECT 1\",\"url\":\"${b.word}\"}", "{\"sql\":\"SELECT 1\",\"max_rows\":-1}"] {
+    for args in ["[]", "5", "\"${b.word}\"", "true", "null"] {
+        let a = bcloud.mcp.handle(settings(b), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_pg_query\",\"arguments\":$args}}") ?? ""
+        c.watch(b, "non-object arguments", a)
+        c.expect("non-object arguments did not return -32602", a.contains("\"error\":{\"code\":-32602,") && !a.contains("\"result\":"))
+    }
+    for args in ["{\"sql\":5}", "{\"sql\":\"SELECT 1\",\"sql\":\"DROP TABLE x\"}", "{\"sql\":\"SELECT 1\",\"url\":\"${b.word}\"}", "{\"sql\":\"SELECT 1\",\"max_rows\":-1}"] {
         let a = bcloud.mcp.handle(settings(b), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_pg_query\",\"arguments\":$args}}") ?? ""
         c.watch(b, "broken arguments", a)
         c.expect("broken arguments were taken", a.contains("\"isError\":true"))
@@ -1094,7 +1099,87 @@ priv fn check_bicep_polish(b: Bench) -> Check needs { World } fails { std.sys.Io
     let ctrl_js = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
     c.watch(b, "bicep resource key control", both(ctrl_js))
     c.expect("false bicep-syntax on property key named resource", ctrl_js.code == 0 && ctrl_js.out.contains("\"findings\":[]"))
+    check_bicep_polish_cs3(b, mut c, path, mcp_call)?
     c
+}
+
+priv fn check_bicep_polish_cs3(b: Bench, mut c: Check, path: str, mcp_call: str) needs { World } fails { std.sys.IoError } {
+    // 12. Cold Stress #3 B1: direct member-access elements inside resource lists (`securityRules: [cfg.web]`).
+    put_text(path, "var cfg = { web: { properties: { access: 'Allow', direction: 'Inbound', sourceAddressPrefix: '*' } } }\nresource g 'Microsoft.Network/networkSecurityGroups@2023-09-01' = { properties: { securityRules: [cfg.web] } }\n")?
+    for form in ["--json", "--"] {
+        let o = bcloud.app.run(settings(b), ["bicep", "audit", form.clone(), "bicep-polish"])
+        c.watch(b, "CS3 B1 securityRules [cfg.web]", both(o))
+        c.expect("CS3 B1 [cfg.web] missed open-to-internet", o.code == 1 && o.out.contains("open-to-internet"))
+    }
+    let m_cs3_b1 = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
+    c.watch(b, "MCP CS3 B1 [cfg.web]", m_cs3_b1)
+    c.expect("MCP CS3 B1 [cfg.web] missed open-to-internet", m_cs3_b1.contains("\"isError\":false") && m_cs3_b1.contains("open-to-internet"))
+
+    // 13. Cold Stress #3 B2: missing property value inside object literal (`var x = { mode: }`), zero canary leak.
+    for bad_obj in ["var x = { mode: }\n", "var x = { ${b.word}: }\n", "var x = {\n  mode:\n  other: '${b.word}'\n}\n"] {
+        put_text(path, bad_obj)?
+        let o_txt = bcloud.app.run(settings(b), ["bicep", "audit", "bicep-polish"])
+        c.watch(b, "CS3 B2 missing prop value text", both(o_txt))
+        c.expect("CS3 B2 text missed bicep-syntax", o_txt.code == 1 && o_txt.out.contains("bicep-syntax"))
+        let o_js = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+        c.watch(b, "CS3 B2 missing prop value json", both(o_js))
+        c.expect("CS3 B2 json missed bicep-syntax", o_js.code == 1 && o_js.out.contains("\"rule\":\"bicep-syntax\""))
+        let m_b2 = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
+        c.watch(b, "MCP CS3 B2 missing prop value", m_b2)
+        c.expect("MCP CS3 B2 missed bicep-syntax", m_b2.contains("\"isError\":false") && m_b2.contains("bicep-syntax"))
+    }
+
+    // 14. Cold Stress #3 B3: ignore `tags: { ... }` and `tags: <var>` for resource security rules while catching secrets.
+    put_text(path, "resource v 'Microsoft.KeyVault/vaults@2023-07-01' = {\n  tags: { publicNetworkAccess: 'Enabled' }\n  properties: { publicNetworkAccess: 'Disabled' }\n}\n")?
+    let t_kv = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+    c.watch(b, "CS3 B3 KeyVault tags", both(t_kv))
+    c.expect("CS3 B3 false positive on tags", t_kv.code == 0 && t_kv.out.contains("\"findings\":[]"))
+
+    put_text(path, "var myTags = { publicNetworkAccess: 'Enabled', minimumTlsVersion: 'TLS1_2' }\nresource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: 'sttags'\n  tags: { minimumTlsVersion: 'TLS1_2', publicNetworkAccess: 'Enabled' }\n  properties: { supportsHttpsTrafficOnly: true, allowBlobPublicAccess: false }\n}\nresource st2 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: 'sttags2'\n  tags: myTags\n  properties: { supportsHttpsTrafficOnly: true, allowBlobPublicAccess: false }\n}\n")?
+    let t_st = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+    c.watch(b, "CS3 B3 tags no suppress", both(t_st))
+    c.expect("CS3 B3 tags suppressed tls-not-stated or fired public-network-access", t_st.code == 0 && t_st.out.contains("\"rule\":\"tls-not-stated\"") && !t_st.out.contains("public-network-access"))
+    let m_t_st = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
+    c.watch(b, "MCP CS3 B3 tags", m_t_st)
+    c.expect("MCP CS3 B3 tags failed", m_t_st.contains("\"isError\":false") && m_t_st.contains("tls-not-stated") && !m_t_st.contains("public-network-access"))
+
+    put_text(path, "resource v 'Microsoft.KeyVault/vaults@2023-07-01' = {\n  tags: { publicNetworkAccess: 'Enabled', adminPassword: '${b.word}' }\n  properties: { publicNetworkAccess: 'Disabled' }\n}\n")?
+    let t_sec = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+    c.watch(b, "CS3 B3 secret in tags", both(t_sec))
+    c.expect("CS3 B3 missed secret inside tags", t_sec.code == 1 && t_sec.out.contains("hardcoded-secret") && !t_sec.out.contains("public-network-access"))
+
+    // 15. Cold Stress #3 B4: MCP tools/call protocol -32602 errors (unknown/missing name, non-object arguments, verify nulls).
+    for bad_req in [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${b.word}\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":123,\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_bicep_audit\",\"arguments\":\"${b.word}\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_bicep_audit\",\"arguments\":[]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_verify\",\"arguments\":{\"mode\":\"fixture\",\"target\":null}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcloud_verify\",\"arguments\":{\"mode\":\"fixture\",\"confirm_remote\":null}}}",
+    ] {
+        let resp = bcloud.mcp.handle(settings(b), bad_req) ?? ""
+        c.watch(b, "CS3 B4 MCP -32602", resp)
+        c.expect("CS3 B4 did not return -32602", resp.contains("\"error\":{\"code\":-32602,") && !resp.contains("\"result\":"))
+    }
+
+    // 16. Cold Stress #3 B5: exact binding indirection depth 24 resolves cleanly, depth 25 stops safely.
+    let chain: Vec<str> = ["var d0 = 'TLS1_0'"]
+    for i in 1u64..26 { chain.push("var d$i = d${i - 1}") }
+    chain.push("resource s24 'Microsoft.Storage/storageAccounts@2023-01-01' = { name: 's24', properties: { supportsHttpsTrafficOnly: true, allowBlobPublicAccess: false, minimumTlsVersion: d24 } }")
+    put_text(path, "${std.text.join(chain, "\n")}\n")?
+    let d24 = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+    c.watch(b, "CS3 B5 depth 24", both(d24))
+    c.expect("CS3 B5 exact depth 24 missed old-tls", d24.code == 1 && d24.out.contains("\"rule\":\"old-tls\""))
+
+    let chain25: Vec<str> = ["var d0 = 'TLS1_0'"]
+    for i in 1u64..26 { chain25.push("var d$i = d${i - 1}") }
+    chain25.push("resource s25 'Microsoft.Storage/storageAccounts@2023-01-01' = { name: 's25', properties: { supportsHttpsTrafficOnly: true, allowBlobPublicAccess: false, minimumTlsVersion: d25 } }")
+    put_text(path, "${std.text.join(chain25, "\n")}\n")?
+    let d25 = bcloud.app.run(settings(b), ["bicep", "audit", "--json", "bicep-polish"])
+    c.watch(b, "CS3 B5 depth 25", both(d25))
+    c.expect("CS3 B5 depth 25 did not stop", d25.code == 0 && d25.out.contains("\"findings\":[]"))
 }
 
 /// Runs all checks in `root`, an empty folder named `root` that the caller made and removes with its parent.

@@ -921,3 +921,171 @@ resource custom 'Microsoft.Resources/deployments@2022-09-01' = { name: 'dep', re
         assert ct_js.code == 0 && ct_js.out.contains("\"findings\":[]")
     }
 }
+
+test "bicep: Cold Stress #3 regressions B1, B2, B3, and exact depth 24" {
+    // B1: direct member-access expressions inside resource lists (`securityRules: [cfg.web]`, `[a.b.c]`, `var rules = [cfg.web]`, `sourceAddressPrefixes: [cfg.any]`).
+    let b1_direct = r#"
+var cfg = { web: { properties: { access: 'Allow', direction: 'Inbound', sourceAddressPrefix: '*' } } }
+resource g 'Microsoft.Network/networkSecurityGroups@2023-09-01' = { properties: { securityRules: [cfg.web] } }
+"#
+    std.test.assert_eq("B1 securityRules: [cfg.web]", found(b1_direct), "open-to-internet@2:sourceAddressPrefix")
+
+    let b1_deep = r#"
+var root = { net: { rules: { web: { properties: { access: 'Allow', direction: 'Inbound', sourceAddressPrefix: '0.0.0.0/0' } } } } }
+var listRules = [root.net.rules.web]
+var anySrc = { cidr: '*' }
+resource g1 'Microsoft.Network/networkSecurityGroups@2023-09-01' = { properties: { securityRules: [root.net.rules.web] } }
+resource g2 'Microsoft.Network/networkSecurityGroups@2023-09-01' = { properties: { securityRules: listRules } }
+resource g3 'Microsoft.Network/networkSecurityGroups/securityRules@2023-09-01' = {
+  properties: { access: 'Allow', direction: 'Inbound', sourceAddressPrefixes: [anySrc.cidr] }
+}
+"#
+    std.test.assert_eq(
+        "B1 multi-hop list member access and sourceAddressPrefixes",
+        found(b1_deep),
+        "open-to-internet@2:sourceAddressPrefix open-to-internet@2:sourceAddressPrefix open-to-internet@8:sourceAddressPrefixes",
+    )
+
+    let b1_unused = r#"
+var cfg = { web: { properties: { access: 'Allow', direction: 'Inbound', sourceAddressPrefix: '*' } } }
+var cyc = { self: cyc }
+resource g 'Microsoft.Network/networkSecurityGroups@2023-09-01' = { properties: { securityRules: [cyc.self] } }
+"#
+    std.test.assert_eq("B1 unused var and cyclic member list stay clean", found(b1_unused), "")
+
+    // B2: missing property value inside object literal -> bicep-syntax with zero snippet leakage.
+    let marker = "LEAK_SENTINEL_CS3_999"
+    for bad_obj in [
+        "var x = { mode: }\n",
+        "var x = { mode: , b: 'ok' }\n",
+        "var x = {\n  mode:\n}\n",
+        "var x = {\n  mode:\n  other: 'ok'\n}\n",
+        "var x = { a: 'ok', $marker: }\n",
+        "resource v 'Microsoft.KeyVault/vaults@2023-07-01' = { name: }\n",
+        "var x = { a: { b: } }\n",
+    ] {
+        let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
+        scan_text("bad_obj.bicep", bad_obj, mut r)
+        let has_syntax = false
+        for f in r.findings {
+            if f.rule == "bicep-syntax" && f.severity == Severity.High { has_syntax = true }
+            assert !f.name.contains(marker) && !f.rule.contains(marker)
+        }
+        assert has_syntax
+    }
+    // Valid multiline property value and ternary inside object must stay clean.
+    for good_obj in [
+        "var x = {\n  mode:\n    'val'\n}\n",
+        "var x = {\n  a: cond ? 'x' : 'y'\n  b: cond\n    ? '1'\n    : '2'\n}\n",
+    ] {
+        std.test.assert_eq("B2 valid object syntax", found(good_obj), "")
+    }
+
+    // B3: ignore `tags: { ... }` and `tags: <var>` for resource security rules while keeping hardcoded secrets global.
+    let b3_kv = r#"
+resource v 'Microsoft.KeyVault/vaults@2023-07-01' = {
+  tags: { publicNetworkAccess: 'Enabled' }
+  properties: { publicNetworkAccess: 'Disabled' }
+}
+"#
+    std.test.assert_eq("B3 KeyVault tags ignored", found(b3_kv), "")
+
+    let b3_no_suppress = r#"
+resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'sttags'
+  tags: {
+    minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: 'true'
+    allowBlobPublicAccess: 'false'
+    publicNetworkAccess: 'Enabled'
+  }
+  properties: {}
+}
+"#
+    std.test.assert_eq(
+        "B3 tags never suppress missing checks or trigger public-network-access",
+        found(b3_no_suppress),
+        "https-not-stated@2:st tls-not-stated@2:st blob-access-not-stated@2:st",
+    )
+
+    let b3_var_tags = r#"
+var tagMap = { publicNetworkAccess: 'Enabled', minimumTlsVersion: 'TLS1_2' }
+var tagHolder = { t: tagMap }
+resource st 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'stvartags'
+  tags: tagMap
+  properties: { supportsHttpsTrafficOnly: true, allowBlobPublicAccess: false }
+}
+resource st2 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  name: 'stmembertags'
+  tags: tagHolder.t
+  properties: { supportsHttpsTrafficOnly: true, allowBlobPublicAccess: false }
+}
+"#
+    std.test.assert_eq("B3 tags var and member ignored", found(b3_var_tags), "tls-not-stated@4:st tls-not-stated@9:st2")
+
+    let b3_secret_in_tags = r#"
+resource v 'Microsoft.KeyVault/vaults@2023-07-01' = {
+  tags: {
+    publicNetworkAccess: 'Enabled'
+    adminPassword: 'realHardcodedSecretValue!'
+  }
+  properties: { publicNetworkAccess: 'Disabled' }
+}
+"#
+    std.test.assert_eq("B3 secret inside tags still caught", found(b3_secret_in_tags), "hardcoded-secret@5:adminPassword")
+
+    // B5: exact depth 24 resolves cleanly (both alias chain and member chain), while depth 25 stops safely.
+    let lines24: Vec<str> = ["var v0 = 'TLS1_0'"]
+    for i in 1u64..26 { lines24.push("var v$i = v${i - 1}") }
+    lines24.push("resource st24 'Microsoft.Storage/storageAccounts@2023-01-01' = { name: 's24', properties: { supportsHttpsTrafficOnly: true, allowBlobPublicAccess: false, minimumTlsVersion: v24 } }")
+    lines24.push("resource st25 'Microsoft.Storage/storageAccounts@2023-01-01' = { name: 's25', properties: { supportsHttpsTrafficOnly: true, allowBlobPublicAccess: false, minimumTlsVersion: v25 } }")
+    let depth_src = "${std.text.join(lines24, "\n")}\n"
+    std.test.assert_eq("B5 exact depth 24 alias resolves, depth 25 stops", found(depth_src), "old-tls@27:minimumTlsVersion")
+
+    let mlines: Vec<str> = ["var m0 = { n: 'Enabled' }"]
+    for i in 1u64..25 { mlines.push("var m$i = { n: m${i - 1}.n }") }
+    mlines.push("resource ms24 'Microsoft.Storage/storageAccounts@2023-01-01' = { name: 'm24', properties: { supportsHttpsTrafficOnly: true, allowBlobPublicAccess: false, minimumTlsVersion: 'TLS1_2', publicNetworkAccess: m23.n } }")
+    mlines.push("resource ms25 'Microsoft.Storage/storageAccounts@2023-01-01' = { name: 'm25', properties: { supportsHttpsTrafficOnly: true, allowBlobPublicAccess: false, minimumTlsVersion: 'TLS1_2', publicNetworkAccess: m24.n } }")
+    let mdepth_src = "${std.text.join(mlines, "\n")}\n"
+    std.test.assert_eq("B5 exact depth 24 member chain resolves, depth 25 stops", found(mdepth_src), "public-network-access@26:publicNetworkAccess")
+
+    // E2E CLI text, CLI JSON, and MCP for B1, B2, B3, exact depth 24, and medium/low exit 0 vs high exit 1.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcloud-bicep-cs3-")?
+        defer tmp.close()?
+        let s = bcloud.app.Settings { root: tmp.path() }
+        let mcp_call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_bicep_audit","arguments":{"dir":"."}}}"#
+
+        // B1 E2E
+        std.sys.write_text(tmp.join("main.bicep")?, b1_direct)?
+        let r1_txt = bcloud.app.run(s, ["bicep", "audit", "."])
+        assert r1_txt.code == 1 && r1_txt.out.contains("open-to-internet")
+        let r1_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert r1_js.code == 1 && r1_js.out.contains("\"rule\":\"open-to-internet\"")
+        let r1_mcp = bcloud.mcp.handle(s, mcp_call) ?? ""
+        assert r1_mcp.contains("\"isError\":false") && r1_mcp.contains("open-to-internet")
+
+        // B2 E2E
+        std.sys.write_text(tmp.join("main.bicep")?, "var x = { mode: }\n")?
+        let r2_txt = bcloud.app.run(s, ["bicep", "audit", "."])
+        assert r2_txt.code == 1 && r2_txt.out.contains("bicep-syntax")
+        let r2_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert r2_js.code == 1 && r2_js.out.contains("\"rule\":\"bicep-syntax\"")
+        let r2_mcp = bcloud.mcp.handle(s, mcp_call) ?? ""
+        assert r2_mcp.contains("\"isError\":false") && r2_mcp.contains("bicep-syntax")
+
+        // B3 E2E (clean exit 0 on tags with publicNetworkAccess: Enabled; exit 0 with low findings on missing TLS)
+        std.sys.write_text(tmp.join("main.bicep")?, b3_kv)?
+        let r3_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert r3_js.code == 0 && r3_js.out.contains("\"findings\":[]")
+        std.sys.write_text(tmp.join("main.bicep")?, b3_no_suppress)?
+        let r3_low = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert r3_low.code == 0 && r3_low.out.contains("\"rule\":\"tls-not-stated\"") && !r3_low.out.contains("public-network-access")
+
+        // Depth 24 E2E
+        std.sys.write_text(tmp.join("main.bicep")?, depth_src)?
+        let rd_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert rd_js.code == 1 && rd_js.out.contains("\"rule\":\"old-tls\"")
+    }
+}

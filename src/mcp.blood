@@ -77,15 +77,50 @@ test "mcp: JSON null defaults to no PG parameters" {
     }
 }
 
-test "v280: verify defaults null target and confirmation without authorizing remote" {
+test "v280: verify rejects explicit null target and confirmation while preserving omitted defaults" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_verify","arguments":{"mode":"fixture","target":null,"confirm_remote":null}}}"#
         let s = bcloud.app.Settings {}
-        let ok = handle(s,line) ?? ""
+        let ok = handle(s, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_verify","arguments":{"mode":"fixture"}}}"#) ?? ""
         assert ok.contains("\"isError\":false") && ok.contains("planned_effects")
-        let remote = handle(s,line.replace("fixture","remote")) ?? ""
+        let remote = handle(s, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_verify","arguments":{"mode":"remote"}}}"#) ?? ""
         assert remote.contains("\"isError\":true") && remote.contains("requires --confirm-remote")
-        assert (handle(s,line.replace("remote\":null","remote\":1")) ?? "").contains("confirm_remote must be boolean")
+        assert (handle(s, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_verify","arguments":{"mode":"remote","confirm_remote":1}}}"#) ?? "").contains("confirm_remote must be boolean")
+        for bad_null in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_verify","arguments":{"mode":"fixture","target":null}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_verify","arguments":{"mode":"fixture","confirm_remote":null}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_verify","arguments":{"mode":"fixture","target":null,"confirm_remote":null}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_verify","arguments":{"mode":"remote","confirm_remote":null}}}"#,
+        ] {
+            let resp = handle(s, bad_null) ?? ""
+            assert resp.contains("\"error\":{\"code\":-32602,") && !resp.contains("\"result\":")
+        }
+    }
+}
+
+test "mcp: tools/call protocol errors return JSON-RPC -32602 while tool errors keep isError" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = bcloud.app.Settings {}
+        for req in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"unknown","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":123,"arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":null,"arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_bicep_audit","arguments":"bad"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_bicep_audit","arguments":[]}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_bicep_audit","arguments":123}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_bicep_audit","arguments":true}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_bicep_audit","arguments":null}}"#,
+        ] {
+            let resp = handle(s, req) ?? ""
+            assert resp.contains("\"error\":{\"code\":-32602,") && !resp.contains("\"result\":")
+        }
+        // Real tool execution errors remain result.isError: true.
+        let tool_err = handle(s, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_env_audit","arguments":{}}}"#) ?? ""
+        assert tool_err.contains("\"isError\":true") && tool_err.contains("\"result\":") && !tool_err.contains("\"error\":")
+        // Omitted arguments defaults cleanly to empty object.
+        let omitted = handle(s, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_env_audit"}}"#) ?? ""
+        assert omitted.contains("\"isError\":true") && omitted.contains("file is required")
     }
 }
 
@@ -155,6 +190,31 @@ priv fn pg_args(args: std.json.Value) -> bcloud.app.PgCall fails { bcloud.app.Fa
     bcloud.app.PgCall { dsn: text_arg(args, "dsn")?, params, url_env: text_arg(args, "url_env")?, env_file: text_arg(args, "env_file")?, key: text_arg(args, "key")?, max_rows: number_arg(args, "max_rows", 100)? }
 }
 
+priv fn tool_cmd(name: str) -> Option<str> {
+    match name {
+        "bcloud_pg_migrate_check" => .Some("mcp-pg-migrate-check"),
+        "bcloud_pg_analyze" => .Some("mcp-pg-analyze"),
+        "bcloud_pg_plan_drift" => .Some("mcp-pg-plan-drift"),
+        "bcloud_verify" => .Some("mcp-verify"),
+        "bcloud_env_audit" => .Some("mcp-env-audit"),
+        "bcloud_pg_query" => .Some("mcp-pg-query"),
+        "bcloud_pg_explain" => .Some("mcp-pg-explain"),
+        "bcloud_env_diff" => .Some("mcp-env-diff"),
+        "bcloud_pg_schema" => .Some("mcp-pg-schema"),
+        "bcloud_docker_ps" => .Some("mcp-docker-ps"),
+        "bcloud_docker_inspect" => .Some("mcp-docker-inspect"),
+        "bcloud_docker_logs" => .Some("mcp-docker-logs"),
+        "bcloud_bicep_audit" => .Some("mcp-bicep-audit"),
+        _ => .None,
+    }
+}
+
+priv fn verify_null_err(args: std.json.Value) -> Option<str> {
+    if args.get_view("target") is .Some(v) && v.is_null() { return .Some("target must be a string") }
+    if args.get_view("confirm_remote") is .Some(v) && v.is_null() { return .Some("confirm_remote must be a boolean") }
+    .None
+}
+
 priv fn call(s: bcloud.app.Settings, name: str, args: std.json.Value) -> bcloud.app.Result_ needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Unix, std.tasks.Tasks } fails { bcloud.app.Failure } {
     match name {
         "bcloud_pg_migrate_check" => {
@@ -171,7 +231,8 @@ priv fn call(s: bcloud.app.Settings, name: str, args: std.json.Value) -> bcloud.
         }
         "bcloud_verify" => {
             known_args(args,["mode","target","confirm_remote"])?
-            let confirm = if args.get_view("confirm_remote") is .Some(x) && !x.is_null() { x.as_bool() ?? fail wrong("confirm_remote must be boolean") } else { false }
+            if verify_null_err(args) is .Some(msg) { fail wrong(msg) }
+            let confirm = if args.get_view("confirm_remote") is .Some(x) { x.as_bool() ?? fail wrong("confirm_remote must be boolean") } else { false }
             bcloud.app.verify(s,required_text(args,"mode")?,text_arg(args,"target")?,confirm)?
         }
         "bcloud_env_audit" => {
@@ -260,33 +321,32 @@ priv fn handle_tracked(s: bcloud.app.Settings, line: str, mut info: CallInfo) ->
         "tools/call" => {
             if !has_params || !params.is_object() {
                 problem(id, -32602, "params must be an object")
+            } else if params.get_view("name") is .Some(name_val) && name_val.as_str() is .Some(name) {
+                if tool_cmd(name) is .Some(cmd) {
+                    info.cmd = cmd
+                    let has_args = params.get_view("arguments") is .Some(_)
+                    let args = if params.get_view("arguments") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
+                    if has_args && !args.is_object() {
+                        problem(id, -32602, "arguments must be an object")
+                    } else if name == "bcloud_verify" && verify_null_err(args) is .Some(msg) {
+                        problem(id, -32602, msg)
+                    } else {
+                        // Off is no error: an agent goes on without the answer. It is never an answer without protection.
+                        let (doc, bad) = if s.off { ("{\"ok\":true,\"disabled\":true}", false) } else {
+                            try {
+                                let result = call(s, name, args)?
+                                (result.json.clone(), bcloud.names.one_of(name,["bcloud_pg_explain","bcloud_pg_migrate_check","bcloud_pg_plan_drift","bcloud_verify"]) && result.bad)
+                            } catch { e => (bcloud.app.error_json(e), true) }
+                        }
+                        return .Some(tool_reply(id, doc, bad, mut info))
+                    }
+                } else {
+                    info.cmd = "mcp-unknown"
+                    problem(id, -32602, "unknown tool")
+                }
             } else {
-                let name = if params.get_view("name") is .Some(p) { p.as_str() ?? "" } else { "" }
-                let args = if params.get_view("arguments") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
-                info.cmd = match name {
-                    "bcloud_pg_migrate_check" => "mcp-pg-migrate-check",
-                    "bcloud_pg_analyze" => "mcp-pg-analyze",
-                    "bcloud_pg_plan_drift" => "mcp-pg-plan-drift",
-                    "bcloud_verify" => "mcp-verify",
-                    "bcloud_env_audit" => "mcp-env-audit",
-                    "bcloud_pg_query" => "mcp-pg-query",
-                    "bcloud_pg_explain" => "mcp-pg-explain",
-                    "bcloud_env_diff" => "mcp-env-diff",
-                    "bcloud_pg_schema" => "mcp-pg-schema",
-                    "bcloud_docker_ps" => "mcp-docker-ps",
-                    "bcloud_docker_inspect" => "mcp-docker-inspect",
-                    "bcloud_docker_logs" => "mcp-docker-logs",
-                    "bcloud_bicep_audit" => "mcp-bicep-audit",
-                    _ => "mcp-unknown",
-                }
-                // Off is no error: an agent goes on without the answer. It is never an answer without protection.
-                let (doc, bad) = if s.off { ("{\"ok\":true,\"disabled\":true}", false) } else {
-                    try {
-                        let result = call(s, name, args)?
-                        (result.json.clone(), bcloud.names.one_of(name,["bcloud_pg_explain","bcloud_pg_migrate_check","bcloud_pg_plan_drift","bcloud_verify"]) && result.bad)
-                    } catch { e => (bcloud.app.error_json(e), true) }
-                }
-                return .Some(tool_reply(id, doc, bad, mut info))
+                info.cmd = "mcp-unknown"
+                problem(id, -32602, "tool name must be a string")
             }
         }
         _ => problem(id, -32601, "no such method"),

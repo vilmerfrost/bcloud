@@ -44,12 +44,11 @@ id | comment | password_hash
 | `bcloud docker ps [--all]` | containers |
 | `bcloud docker logs <container>` | the end of a log, redacted |
 | `bcloud docker inspect <container>` | state, ports, mounts and the names of the environment |
-| `bcloud bicep audit [dir]` | hardcoded secrets, public access, weak TLS, and all resources |
+| `bcloud bicep audit [dir]` | hardcoded secrets, public access, weak TLS, syntax diagnostics and all resources (exits 1 on high-severity findings) |
 | `bcloud mcp` | the MCP server on stdin and stdout |
 | `bcloud torture-check --all` | attacks this build and counts the bytes that leak |
 
-`--json` gives JSON, `--root DIR` sets the folder that no file may lead out of. Exit status: `0` fine, `1` refused, failed
-or found something, `2` wrong usage. `BCLOUD_OFF=1` returns disabled inspection results. MCP tool calls report disabled. Help, version and torture checks remain available.
+`--json` gives JSON, `--root DIR` sets the folder that no file may lead out of. Exit status: `0` fine (or medium/low `bicep audit` findings only), `1` refused, failed or high-severity/audit findings, `2` wrong usage. `BCLOUD_OFF=1` returns disabled inspection results. MCP tool calls report disabled. Help, version and torture checks remain available.
 
 ### Check migrations and plans offline
 
@@ -178,7 +177,7 @@ The command reads explicit entries only. It does not expand variables, follow `e
 
 ### Audit Bicep
 
-The Bicep audit resolves simple top-level `var` and `param` default indirections (including chained `var` bindings and `var` objects or lists referenced from a `resource`), scopes resource security rules strictly to `resource` blocks (ignoring non-resource `var`, `param`, `output`, `type`, `module` and `metadata` object literals while still reporting hardcoded secrets everywhere), and emits a high-severity `bicep-syntax` finding on malformed Bicep files (unbalanced delimiters, unterminated strings or block comments, unclosed interpolations, truncated declarations or unexpected top-level syntax) instead of exiting 0 cleanly.
+The Bicep audit resolves simple top-level `var` and `param` default indirections (cycle-safe up to depth 24, including chained `var` bindings, `var` objects or lists referenced from a `resource`, and direct member-access elements such as `securityRules: [cfg.web]`), scopes resource security rules strictly to `resource` blocks while ignoring `tags` metadata blocks on resources (and non-resource `var`, `param`, `output`, `type`, `module` and `metadata` object literals, while still reporting hardcoded secrets everywhere), and emits a high-severity `bicep-syntax` finding on malformed Bicep files (unbalanced delimiters, unterminated strings or block comments, unclosed interpolations, missing object property values, truncated declarations or unexpected top-level syntax) instead of exiting 0 cleanly. `bcloud bicep audit` exits `1` when any high-severity finding is present; medium and low findings (such as `param-not-secure`, `registry-admin-user`, `plain-ftp`, `network-default-allow` and `*-not-stated`) are reported in stdout and JSON with exit `0`.
 
 The Bicep audit pairs each setting with its name across `slotSetting`. A name ending in `Uri`, `Url` or `Name` alone
 does not identify a credential. Literal credentials in `@secure()` outputs still count.
@@ -228,9 +227,7 @@ Every answer goes through `bsafe.redact` at the end as well.
 
 ## Configuration
 
-`bcloud.toml` in the root, see [bcloud.example.toml](bcloud.example.toml). It is the only way to allow another machine. A
-file that is broken, has an unknown key or is a link out of the root stops the command. Whoever may write this file may widen
-what an agent can reach, so keep it out of the agent's hands.
+`bcloud.toml` in the root, see [bcloud.example.toml](bcloud.example.toml). It is the only way to allow another machine. Commands that load configuration (`pg query`, `pg explain`, `pg schema`, `pg migrate-check`, `docker *`, `verify --mode dry-run|remote`, and `env-audit` when neither `--require` nor `--example` is passed) fail if `bcloud.toml` is broken, has an unknown key or is a link out of the root. Commands that do not consult `bcloud.toml` (`bicep audit`, `env diff`, `pg analyze`, `pg plan-drift`, `verify --mode fixture`) do not load it. Whoever may write this file may widen what an agent can reach, so keep it out of the agent's hands.
 
 ## MCP
 
@@ -242,7 +239,7 @@ The thirteen tools are `bcloud_env_audit`, `bcloud_env_diff`, `bcloud_pg_explain
 `bcloud_docker_inspect`, `bcloud_bicep_audit`, `bcloud_pg_migrate_check`, `bcloud_pg_analyze`, `bcloud_pg_plan_drift` and `bcloud_verify`. One message has 1 MiB at most.
 
 Pass `a` and `b` to `bcloud_env_diff`. Differences are a successful comparison.
-Use `dsn`, `url_env` or `env_file` with optional `key` on query, explain and schema. Migration takes `file` and optional `before`, `sample_json`, `dsn`. Analyze takes `file` and optional `schema`. Drift requires `baseline` and `candidate`. Verify requires `mode`. A missing or null `target` uses the mode default. A missing or null `confirm_remote` means `false`. Remote mode requires the boolean `true`. Query and explain accept
+Use `dsn`, `url_env` or `env_file` with optional `key` on query, explain and schema. Migration takes `file` and optional `before`, `sample_json`, `dsn`. Analyze takes `file` and optional `schema`. Drift requires `baseline` and `candidate`. Verify requires `mode`. Omit `target` for the mode default and omit `confirm_remote` for `false`; explicit `null` on `target` or `confirm_remote` is rejected with JSON-RPC `-32602`. Remote mode requires the boolean `true`. Query and explain accept
 `params` as an ordered array of strings. Omit it or use `null` for no parameters (`[]`).
 Pass one string for `sql` to query. For `bcloud_pg_explain`, pass
 a string or an array of SQL strings and optional `warn_seqscan` (default false).
@@ -250,7 +247,7 @@ a string or an array of SQL strings and optional `warn_seqscan` (default false).
 Pass a container name or ID in `container` for inspect and logs. Inspect returns environment names only.
 Optional arguments accept `null` for their defaults. `max_rows` defaults to 100 and `tail` to 200.
 Both require positive integers. `all` defaults to false and `require` to an empty list.
-Tool errors name invalid parameters. A withheld result sets `isError` to true.
+Tool errors name invalid parameters and return `result.isError: true`. Protocol-level `tools/call` errors (missing or non-string `name`, unknown tool name, non-object `arguments`, or explicit `null` on non-nullable `bcloud_verify` arguments) return a JSON-RPC `-32602` error envelope. A withheld result sets `isError` to true.
 
 ## What it cannot do
 
