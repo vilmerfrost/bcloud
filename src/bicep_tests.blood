@@ -447,3 +447,173 @@ test "bicep: CLI and MCP surface indirection, scoping and malformed syntax" {
         assert mcp_bad.contains("\"isError\":false") && mcp_bad.contains("bicep-syntax")
     }
 }
+
+test "bicep: QA audit regressions for syntax leaks, conditional bodies, loop literals and rule vars" {
+    // 1. Never echo raw resource-type text in bicep-syntax diagnostics or resources.
+    for bad in [
+        "resource st 'qaSyntheticMarkerZq8123'\n",
+        "resource st 'qaSyntheticMarkerZq8123",
+        "resource st 'qaSyntheticMarkerZq8123' = { name: 's' }\n",
+        "resource qaSyntheticMarkerZq8123 'Microsoft.Storage/storageAccounts@2023-05-01'\n",
+        "resource parent 'Microsoft.Storage/storageAccounts@2023-05-01' = {\n  name: 'p'\n  properties: { minimumTlsVersion: 'TLS1_2', allowBlobPublicAccess: false, supportsHttpsTrafficOnly: true }\n  resource child 'qaSyntheticMarkerZq8123' = { name: 'c' }\n}\n",
+    ] {
+        let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
+        scan_text("bad.bicep", bad, mut r)
+        let has_syntax = false
+        for f in r.findings {
+            if f.rule == "bicep-syntax" && f.severity == Severity.High { has_syntax = true }
+            assert !f.name.contains("qaSyntheticMarkerZq8123")
+        }
+        for res in r.resources {
+            assert !res.kind.contains("qaSyntheticMarkerZq8123") && !res.symbol.contains("qaSyntheticMarkerZq8123")
+        }
+        assert has_syntax
+    }
+
+    // 2. Conditional resource `= if (...)` without a body `{ ... }` emits bicep-syntax.
+    for missing_body in [
+        "resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = if (true)\n",
+        "resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = if (true)",
+        "resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = if (true)\nvar x = 1\n",
+        "resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = if (true)\nresource st2 'Microsoft.Storage/storageAccounts@2023-05-01' = { name: 'ok' }\n",
+        "resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = [for x in xs: if (true)]\n",
+        "resource parent 'Microsoft.Storage/storageAccounts@2023-05-01' = {\n  name: 'p'\n  properties: { minimumTlsVersion: 'TLS1_2', allowBlobPublicAccess: false, supportsHttpsTrafficOnly: true }\n  resource child 'blobServices@2023-05-01' = if (true)\n}\n",
+    ] {
+        let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
+        scan_text("cond.bicep", missing_body, mut r)
+        let has_syntax = false
+        for f in r.findings {
+            if f.rule == "bicep-syntax" && f.severity == Severity.High { has_syntax = true }
+        }
+        assert has_syntax
+    }
+    let multiline_cond = "resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = if (true)\n{\n  name: 's'\n  properties: { minimumTlsVersion: 'TLS1_0', allowBlobPublicAccess: false, supportsHttpsTrafficOnly: true }\n}\n"
+    std.test.assert_eq("multiline cond", found(multiline_cond), "old-tls@4:minimumTlsVersion")
+
+    // 3. Inline object literals inside `[for x in [{ name: 'store' }]: { ... }]` must not prematurely open resource body.
+    let loop_inline = r#"
+resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = [for x in [{ name: 'store' }]: {
+  name: x.name
+  properties: { minimumTlsVersion: 'TLS1_0', allowBlobPublicAccess: true, supportsHttpsTrafficOnly: false }
+}]
+"#
+    std.test.assert_eq(
+        "loop inline obj",
+        found(loop_inline),
+        "old-tls@4:minimumTlsVersion public-blob-access@4:allowBlobPublicAccess https-not-enforced@4:supportsHttpsTrafficOnly",
+    )
+    let loop_cond = r#"
+resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = [for (x, idx) in [{ name: 'store', ok: true }]: if (x.ok) {
+  name: x.name
+  properties: { minimumTlsVersion: 'TLS1_0', allowBlobPublicAccess: true, supportsHttpsTrafficOnly: false }
+}]
+"#
+    std.test.assert_eq(
+        "loop inline obj with if",
+        found(loop_cond),
+        "old-tls@4:minimumTlsVersion public-blob-access@4:allowBlobPublicAccess https-not-enforced@4:supportsHttpsTrafficOnly",
+    )
+    let loop_safe = r#"
+resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = [for x in [{ name: 'store', allowBlobPublicAccess: true }]: {
+  name: x.name
+  properties: { minimumTlsVersion: 'TLS1_2', allowBlobPublicAccess: false, supportsHttpsTrafficOnly: true }
+}]
+"#
+    std.test.assert_eq("loop iterable props ignored", found(loop_safe), "")
+
+    // 4. Resolve `var` elements inside `securityRules: [rule]` and `var rules = [rule]`.
+    let inline_var_rule = r#"
+var rule = { name: 'one', properties: { access: 'Allow', direction: 'Inbound', sourceAddressPrefix: '*' } }
+resource nsg 'Microsoft.Network/networkSecurityGroups@2023-09-01' = {
+  properties: { securityRules: [rule] }
+}
+"#
+    std.test.assert_eq("securityRules: [rule]", found(inline_var_rule), "open-to-internet@2:sourceAddressPrefix")
+    let nested_var_rules = r#"
+var rule = { name: 'one', properties: { access: 'Allow', direction: 'Inbound', sourceAddressPrefix: '*' } }
+var rules = [rule]
+resource nsg 'Microsoft.Network/networkSecurityGroups@2023-09-01' = {
+  properties: { securityRules: rules }
+}
+"#
+    std.test.assert_eq("var rules = [rule]", found(nested_var_rules), "open-to-internet@2:sourceAddressPrefix")
+    let mixed_rules = r#"
+var safeRule = { name: 'safe', properties: { access: 'Deny', direction: 'Inbound', sourceAddressPrefix: '*' } }
+var openRule = { name: 'open', properties: { access: 'Allow', direction: 'Inbound', sourceAddressPrefix: '*' } }
+var openAlias = openRule
+var rules = [
+  safeRule
+  openAlias
+]
+resource nsg 'Microsoft.Network/networkSecurityGroups@2023-09-01' = {
+  properties: {
+    securityRules: [
+      safeRule
+      openAlias
+      { name: 'inline', properties: { access: 'Allow', direction: 'Inbound', sourceAddressPrefix: '0.0.0.0/0' } }
+    ]
+  }
+}
+"#
+    std.test.assert_eq("mixed rules without dupes", found(mixed_rules), "open-to-internet@3:sourceAddressPrefix open-to-internet@14:sourceAddressPrefix")
+    let cyclic_rules = r#"
+var a = [b]
+var b = [a]
+resource nsg 'Microsoft.Network/networkSecurityGroups@2023-09-01' = {
+  properties: { securityRules: a }
+}
+"#
+    std.test.assert_eq("cyclic rule list terminates", found(cyclic_rules), "")
+}
+
+test "bicep: CLI and MCP cover all four QA audit repros" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcloud-bicep-qa-")?
+        defer tmp.close()?
+        let s = bcloud.app.Settings { root: tmp.path() }
+        let mcp_call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_bicep_audit","arguments":{"dir":"."}}}"#
+
+        // High #1: never echo raw resource-type text
+        for bad in ["resource st 'qaSyntheticMarkerZq8123'\n", "resource st 'qaSyntheticMarkerZq8123"] {
+            std.sys.write_text(tmp.join("main.bicep")?, bad)?
+            let txt = bcloud.app.run(s, ["bicep", "audit", "."])
+            assert txt.code == 1 && txt.out.contains("bicep-syntax") && !txt.out.contains("qaSyntheticMarkerZq8123") && !txt.err.contains("qaSyntheticMarkerZq8123")
+            let js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+            assert js.code == 1 && js.out.contains("\"rule\":\"bicep-syntax\"") && !js.out.contains("qaSyntheticMarkerZq8123")
+            let mcp = bcloud.mcp.handle(s, mcp_call) ?? ""
+            assert mcp.contains("\"isError\":false") && mcp.contains("bicep-syntax") && !mcp.contains("qaSyntheticMarkerZq8123")
+        }
+
+        // High #2: conditional resource without body
+        std.sys.write_text(tmp.join("main.bicep")?, "resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = if (true)\n")?
+        let c_txt = bcloud.app.run(s, ["bicep", "audit", "."])
+        assert c_txt.code == 1 && c_txt.out.contains("bicep-syntax")
+        let c_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert c_js.code == 1 && c_js.out.contains("\"rule\":\"bicep-syntax\"")
+        let c_mcp = bcloud.mcp.handle(s, mcp_call) ?? ""
+        assert c_mcp.contains("\"isError\":false") && c_mcp.contains("bicep-syntax")
+
+        // High #3: loop resource with inline object literal
+        std.sys.write_text(tmp.join("main.bicep")?, "resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = [for x in [{ name: 'store' }]: {\n  name: x.name\n  properties: { minimumTlsVersion: 'TLS1_0', allowBlobPublicAccess: true, supportsHttpsTrafficOnly: false }\n}]\n")?
+        let l_txt = bcloud.app.run(s, ["bicep", "audit", "."])
+        assert l_txt.code == 1 && l_txt.out.contains("old-tls") && l_txt.out.contains("public-blob-access") && l_txt.out.contains("https-not-enforced")
+        let l_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert l_js.code == 1 && l_js.out.contains("\"rule\":\"old-tls\"") && l_js.out.contains("\"rule\":\"public-blob-access\"") && l_js.out.contains("\"rule\":\"https-not-enforced\"")
+        let l_mcp = bcloud.mcp.handle(s, mcp_call) ?? ""
+        assert l_mcp.contains("\"isError\":false") && l_mcp.contains("old-tls") && l_mcp.contains("public-blob-access") && l_mcp.contains("https-not-enforced")
+
+        // High #4: securityRules: [rule] and var rules = [rule]
+        for body in [
+            "var rule = { name: 'one', properties: { access: 'Allow', direction: 'Inbound', sourceAddressPrefix: '*' } }\nresource nsg 'Microsoft.Network/networkSecurityGroups@2023-09-01' = {\n  properties: { securityRules: [rule] }\n}\n",
+            "var rule = { name: 'one', properties: { access: 'Allow', direction: 'Inbound', sourceAddressPrefix: '*' } }\nvar rules = [rule]\nresource nsg 'Microsoft.Network/networkSecurityGroups@2023-09-01' = {\n  properties: { securityRules: rules }\n}\n",
+        ] {
+            std.sys.write_text(tmp.join("main.bicep")?, body)?
+            let r_txt = bcloud.app.run(s, ["bicep", "audit", "."])
+            assert r_txt.code == 1 && r_txt.out.contains("open-to-internet")
+            let r_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+            assert r_js.code == 1 && r_js.out.contains("\"rule\":\"open-to-internet\"")
+            let r_mcp = bcloud.mcp.handle(s, mcp_call) ?? ""
+            assert r_mcp.contains("\"isError\":false") && r_mcp.contains("open-to-internet")
+        }
+    }
+}

@@ -455,6 +455,73 @@ priv fn ends_with_continuation(toks: Vec<Tok>, start: u64, end: u64) -> bool {
     end >= start + 2 && is(toks[end - 2], .Punct, "=") && is(last, .Punct, ">")
 }
 
+priv fn is_type_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == '/' }
+priv fn is_ver_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' }
+
+priv fn is_valid_resource_type(full: str, top_level: bool) -> bool {
+    let at_pos = std.text.find_byte_in(full, 0, full.len(), '@')
+    if at_pos == 0 || at_pos + 1 >= full.len() { return false }
+    let has_slash = false
+    let prev: u8 = 0
+    for i in 0..at_pos {
+        let b = full.byte(i)
+        if !is_type_byte(b) { return false }
+        if b == '/' {
+            if i == 0 || i + 1 == at_pos || prev == '/' { return false }
+            has_slash = true
+        }
+        if b == '.' && prev == '.' { return false }
+        prev = b
+    }
+    if top_level && !has_slash { return false }
+    for i in at_pos + 1..full.len() {
+        if !is_ver_byte(full.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn check_if_body(toks: Vec<Tok>, if_idx: u64, limit: u64, line: u64) -> u64 fails { SyntaxErr } {
+    let lp = skip_lines(toks, if_idx + 1)
+    if lp >= limit || !is(toks[lp], .Punct, "(") { fail SyntaxErr { line, why: "truncated declaration" } }
+    let rp = match_bracket(toks, lp, "(", ")")
+    if rp <= lp || rp >= limit { fail SyntaxErr { line, why: "truncated declaration" } }
+    let body = skip_lines(toks, rp + 1)
+    if body >= limit || !is(toks[body], .Punct, "{") { fail SyntaxErr { line, why: "truncated declaration" } }
+    body
+}
+
+priv fn check_resource_rhs(toks: Vec<Tok>, after: u64, real_len: u64, line: u64) -> u64 fails { SyntaxErr } {
+    if after >= real_len { fail SyntaxErr { line, why: "truncated declaration" } }
+    if is(toks[after], .Punct, "{") { return after }
+    if is(toks[after], .Name, "if") { return check_if_body(toks, after, real_len, line)? }
+    if is(toks[after], .Punct, "[") {
+        let close = match_bracket(toks, after, "[", "]")
+        if close <= after || close >= real_len { fail SyntaxErr { line, why: "truncated declaration" } }
+        let f = skip_lines(toks, after + 1)
+        if f >= close || !is(toks[f], .Name, "for") { fail SyntaxErr { line, why: "truncated declaration" } }
+        let k = f + 1
+        let d: u64 = 0
+        while k < close {
+            let t = toks[k]
+            if t.kind == T.Punct {
+                if t.text == "{" || t.text == "[" || t.text == "(" { d += 1; k += 1; continue }
+                if (t.text == "}" || t.text == "]" || t.text == ")") && d > 0 { d -= 1; k += 1; continue }
+                if d == 0 && t.text == ":" {
+                    let body = skip_lines(toks, k + 1)
+                    if body < close && is(toks[body], .Punct, "{") { return close }
+                    if body < close && is(toks[body], .Name, "if") {
+                        let _ = check_if_body(toks, body, close, line)?
+                        return close
+                    }
+                }
+            }
+            k += 1
+        }
+        fail SyntaxErr { line, why: "truncated declaration" }
+    }
+    fail SyntaxErr { line, why: "truncated declaration" }
+}
+
 priv fn check_top_level_syntax(toks: Vec<Tok>) -> Option<SyntaxErr> {
     let real_len = if toks.len() >= 6 { toks.len() - 6 } else { 0 }
     let i: u64 = 0
@@ -491,9 +558,16 @@ priv fn check_top_level_syntax(toks: Vec<Tok>) -> Option<SyntaxErr> {
             if after >= real_len || starts_decl(toks, after) { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
         } else if bcloud.names.one_of(t.text, ["resource", "module", "test"]) {
             if i + 2 >= end || toks[i + 1].kind != T.Name || toks[i + 2].kind != T.Text { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            if t.text == "resource" && (!toks[i + 2].fixed || !is_valid_resource_type(toks[i + 2].text, true)) {
+                return .Some(SyntaxErr { line: t.line, why: "invalid resource type" })
+            }
             let .Some(eq) = find_eq_in(toks, i + 3, end) else { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
             let after = skip_lines(toks, eq + 1)
             if after >= real_len || starts_decl(toks, after) { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            if t.text == "resource" {
+                let rhs = check_resource_rhs(toks, after, real_len, t.line) catch { e => return .Some(e) }
+                if rhs > end { end = statement_end(toks, rhs) }
+            }
         } else if t.text == "param" {
             if i + 2 >= end || toks[i + 1].kind != T.Name { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
             if find_eq_in(toks, i + 2, end) is .Some(eq) {
@@ -593,8 +667,30 @@ priv fn close_block(mut blocks: Vec<Block>, mut out: Report) {
     if b.in_resource && b.allow && b.inbound { for f in b.open { out.findings.push(f.clone()) } }
 }
 
+@derive(Copy, Eq)
+priv enum PendingState {
+    WaitEq,
+    WaitStart,
+    InIfHeader,
+    AfterIf,
+    InForHeader,
+    AfterForColon,
+    InForIfHeader,
+    AfterForIf,
+}
+
 priv struct OpenResource { depth: u64, kind: str, line: u64, symbol: str, existing: bool, seen: Vec<str> }
-priv struct PendingResource { depth: u64, kind: str, line: u64, symbol: str, existing: bool, saw_eq: bool }
+priv struct PendingResource {
+    base_brace: u64,
+    base_bracket: u64,
+    base_paren: u64,
+    kind: str,
+    line: u64,
+    symbol: str,
+    existing: bool,
+    state: PendingState,
+    if_opened_paren: bool = false,
+}
 
 priv fn in_active_resource(stack: Vec<OpenResource>) -> bool {
     stack.len() > 0 && !stack[stack.len() - 1].existing
@@ -614,6 +710,41 @@ priv fn skip_lines(toks: Vec<Tok>, from: u64) -> u64 {
     let i = std.num.min(from, toks.len() - 1)
     while i + 1 < toks.len() && toks[i].kind == T.Newline { i += 1 }
     i
+}
+
+priv fn is_list_elem_prev(t: Tok) -> bool { t.kind == T.Newline || is(t, .Punct, "[") || is(t, .Punct, ",") }
+priv fn is_list_elem_next(t: Tok) -> bool { t.kind == T.Newline || is(t, .Punct, "]") || is(t, .Punct, ",") }
+
+/// Resolves standalone identifier elements inside a list literal `[rule, ...]` against top-level `var` bindings.
+priv fn scan_list_var_elements(
+    file: str, toks: Vec<Tok>, bindings: std.Map<str, Binding>, from: u64, to: u64,
+    mut seen: Vec<str>, mut out: Report, rec_depth: u64
+) {
+    if rec_depth >= 8 { return }
+    let brack: u64 = 0
+    let brace: u64 = 0
+    let paren: u64 = 0
+    let k = from
+    while k < to && k + 1 < toks.len() {
+        let t = toks[k]
+        if t.kind == T.Punct {
+            if t.text == "[" { brack += 1 }
+            else if t.text == "]" { if brack > 0 { brack -= 1 } }
+            else if t.text == "{" { brace += 1 }
+            else if t.text == "}" { if brace > 0 { brace -= 1 } }
+            else if t.text == "(" { paren += 1 }
+            else if t.text == ")" { if paren > 0 { paren -= 1 } }
+        } else if brack == 1 && brace == 0 && paren == 0 && t.kind == T.Name && k > from && is_list_elem_prev(toks[k - 1]) && is_list_elem_next(toks[k + 1]) {
+            if resolve_binding(bindings, t.text) is .Some(b) {
+                match b {
+                    Binding.Obj { from: b_from, to: b_to } => scan_resource_slice(file, toks, bindings, b_from, b_to, mut seen, mut out, rec_depth + 1),
+                    Binding.List { from: b_from, to: b_to } => scan_resource_slice(file, toks, bindings, b_from, b_to, mut seen, mut out, rec_depth + 1),
+                    _ => (),
+                }
+            }
+        }
+        k += 1
+    }
 }
 
 priv fn eval_resource_prop(
@@ -649,6 +780,11 @@ priv fn eval_resource_prop(
                 _ => (),
             }
         }
+    } else if rec_depth < 8 && is(v, .Punct, "[") {
+        let close = match_bracket(toks, i + 2, "[", "]")
+        if close > i + 2 {
+            scan_list_var_elements(file, toks, bindings, i + 2, close + 1, mut seen, mut out, rec_depth)
+        }
     }
 }
 
@@ -657,6 +793,9 @@ priv fn scan_resource_slice(
     file: str, toks: Vec<Tok>, bindings: std.Map<str, Binding>, from: u64, to: u64,
     mut seen: Vec<str>, mut out: Report, rec_depth: u64
 ) {
+    if rec_depth < 8 && from < to && is(toks[from], .Punct, "[") {
+        scan_list_var_elements(file, toks, bindings, from, to, mut seen, mut out, rec_depth)
+    }
     let blocks: Vec<Block> = []
     let sources_end: u64 = 0
     let k = from
@@ -697,14 +836,100 @@ priv fn check_prop_secret(file: str, all_: Lexed, bindings: std.Map<str, Binding
     if embeds_secret(all_, v) { out.findings.push(Finding { rule: "hardcoded-secret", severity: .High, file: file.clone(), line: v.line, name: name.clone() }) }
 }
 
+priv fn advance_pending(
+    file: str, toks: Vec<Tok>, i: u64, fresh: bool, depth: u64, bracket_depth: u64, paren_depth: u64,
+    mut pending: Option<PendingResource>, mut res_stack: Vec<OpenResource>, mut out: Report
+) {
+    let .Some(p) = std.mem.replace(mut pending, .None) else { return }
+    let t = toks[i]
+    let at_base = depth == p.base_brace && bracket_depth == p.base_bracket && paren_depth == p.base_paren
+    let at_for = depth == p.base_brace && bracket_depth == p.base_bracket + 1 && paren_depth == p.base_paren
+    if is(t, .Punct, "{") {
+        let open_plain = (p.state == PendingState.WaitStart || p.state == PendingState.AfterIf) && at_base
+        let open_for = (p.state == PendingState.AfterForColon || p.state == PendingState.AfterForIf) && at_for
+        if open_plain || open_for {
+            out.resources.push(Resource { symbol: p.symbol.clone(), kind: bcloud.clean.one_line(p.kind), file: file.clone(), line: p.line, existing: p.existing })
+            res_stack.push(OpenResource { depth, kind: p.kind.clone(), line: p.line, symbol: p.symbol.clone(), existing: p.existing, seen: [] })
+            return
+        }
+        pending = .Some(move p)
+        return
+    }
+    if p.state == PendingState.WaitEq {
+        if is(t, .Punct, "=") && at_base { p.state = PendingState.WaitStart; pending = .Some(move p); return }
+    } else if p.state == PendingState.WaitStart {
+        if is(t, .Name, "if") && at_base { p.state = PendingState.InIfHeader; p.if_opened_paren = false; pending = .Some(move p); return }
+        if is(t, .Punct, "[") && at_base { p.state = PendingState.InForHeader; pending = .Some(move p); return }
+    } else if p.state == PendingState.InIfHeader {
+        if is(t, .Punct, "(") && !p.if_opened_paren && at_base { p.if_opened_paren = true; pending = .Some(move p); return }
+        if is(t, .Punct, ")") && p.if_opened_paren && depth == p.base_brace && bracket_depth == p.base_bracket && paren_depth == p.base_paren + 1 {
+            p.state = PendingState.AfterIf
+            pending = .Some(move p)
+            return
+        }
+    } else if p.state == PendingState.InForHeader {
+        if is(t, .Punct, ":") && at_for {
+            let next_i = skip_lines(toks, i + 1)
+            if is(toks[next_i], .Punct, "{") || is(toks[next_i], .Name, "if") {
+                p.state = PendingState.AfterForColon
+                pending = .Some(move p)
+                return
+            }
+        }
+        if is(t, .Punct, "]") && at_for {
+            out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: p.line, name: "truncated declaration" })
+            return
+        }
+    } else if p.state == PendingState.AfterForColon {
+        if is(t, .Name, "if") && at_for { p.state = PendingState.InForIfHeader; p.if_opened_paren = false; pending = .Some(move p); return }
+        if is(t, .Punct, "]") && at_for {
+            out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: p.line, name: "truncated declaration" })
+            return
+        }
+    } else if p.state == PendingState.InForIfHeader {
+        if is(t, .Punct, "(") && !p.if_opened_paren && at_for { p.if_opened_paren = true; pending = .Some(move p); return }
+        if is(t, .Punct, ")") && p.if_opened_paren && depth == p.base_brace && bracket_depth == p.base_bracket + 1 && paren_depth == p.base_paren + 1 {
+            p.state = PendingState.AfterForIf
+            pending = .Some(move p)
+            return
+        }
+        if is(t, .Punct, "]") && at_for {
+            out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: p.line, name: "truncated declaration" })
+            return
+        }
+    } else if p.state == PendingState.AfterForIf {
+        if is(t, .Punct, "]") && at_for {
+            out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: p.line, name: "truncated declaration" })
+            return
+        }
+    }
+    let next_decl = fresh && at_base && (is(t, .Punct, "@") || (t.kind == T.Name && bcloud.names.one_of(t.text, TOP_KEYWORDS)))
+    let enclosing_close = is(t, .Punct, "}") && depth == p.base_brace && depth > 0
+    if next_decl || enclosing_close {
+        out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: p.line, name: "truncated declaration" })
+        return
+    }
+    pending = .Some(move p)
+}
+
+priv fn in_for_header_top(pending: Option<PendingResource>, depth: u64, bracket_depth: u64, paren_depth: u64) -> bool {
+    if pending is .Some(p) {
+        return p.state == PendingState.InForHeader && depth == p.base_brace && bracket_depth == p.base_bracket + 1 && paren_depth == p.base_paren
+    }
+    false
+}
+
 /// Reads one file into the report.
 pub fn scan_text(file: str, s: str, mut out: Report) {
     let all_ = lex(s)
     let toks = all_.toks
     if all_.syntax_err is .Some(err) {
         out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: err.line, name: err.why.clone() })
-    } else if check_top_level_syntax(toks) is .Some(err) {
+        return
+    }
+    if check_top_level_syntax(toks) is .Some(err) {
         out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: err.line, name: err.why })
+        return
     }
     let bindings = collect_bindings(toks)
     let blocks: Vec<Block> = []
@@ -715,25 +940,18 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
     let res_stack: Vec<OpenResource> = []
     let pending: Option<PendingResource> = .None
     let depth: u64 = 0
+    let bracket_depth: u64 = 0
     let paren_depth: u64 = 0
     let i: u64 = 0
     while i + 5 < toks.len() {
         let t = toks[i]
         let fresh = i == 0 || toks[i - 1].kind == T.Newline
+        advance_pending(file, toks, i, fresh, depth, bracket_depth, paren_depth, mut pending, mut res_stack, mut out)
         if is(t, .Punct, "(") { paren_depth += 1 }
         if is(t, .Punct, ")") { paren_depth = if paren_depth > 0 { paren_depth - 1 } else { 0 } }
-        if pending is .Some(p) {
-            if is(t, .Punct, "=") && depth == p.depth && paren_depth == 0 {
-                pending = .Some(PendingResource { depth: p.depth, kind: p.kind.clone(), line: p.line, symbol: p.symbol.clone(), existing: p.existing, saw_eq: true })
-            } else if fresh && depth == p.depth && t.kind == T.Name && bcloud.names.one_of(t.text, TOP_KEYWORDS) && t.text != "resource" {
-                pending = .None
-            }
-        }
+        if is(t, .Punct, "[") { bracket_depth += 1 }
+        if is(t, .Punct, "]") { bracket_depth = if bracket_depth > 0 { bracket_depth - 1 } else { 0 } }
         if is(t, .Punct, "{") {
-            if pending is .Some(p) && p.saw_eq && depth == p.depth && paren_depth == 0 {
-                res_stack.push(OpenResource { depth, kind: p.kind.clone(), line: p.line, symbol: p.symbol.clone(), existing: p.existing, seen: [] })
-                pending = .None
-            }
             depth += 1
             blocks.push(Block { in_resource: in_active_resource(res_stack) })
         }
@@ -758,10 +976,17 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
         }
         if fresh && is(t, .Name, "resource") && toks[i + 1].kind == T.Name && toks[i + 2].kind == T.Text {
             let full = toks[i + 2].text.clone()
+            if !toks[i + 2].fixed || !is_valid_resource_type(full, depth == 0) {
+                out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: t.line, name: "invalid resource type" })
+                i += 3
+                continue
+            }
             let kind = full[0..std.text.find_byte_in(full, 0, full.len(), '@')].clone()
             let existing = is(toks[i + 4], .Name, "existing") || is(toks[i + 3], .Name, "existing")
-            out.resources.push(Resource { symbol: toks[i + 1].text.clone(), kind: bcloud.clean.one_line(kind), file: file.clone(), line: t.line, existing })
-            pending = .Some(PendingResource { depth, kind, line: t.line, symbol: toks[i + 1].text.clone(), existing, saw_eq: false })
+            pending = .Some(PendingResource {
+                base_brace: depth, base_bracket: bracket_depth, base_paren: paren_depth,
+                kind, line: t.line, symbol: toks[i + 1].text.clone(), existing, state: PendingState.WaitEq,
+            })
             i += 3
             continue
         }
@@ -794,7 +1019,7 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
             continue
         }
         // `name: value`, where the name may stand in quotes.
-        if (t.kind == T.Name || t.kind == T.Text) && is(toks[i + 1], .Punct, ":") {
+        if !in_for_header_top(pending, depth, bracket_depth, paren_depth) && (t.kind == T.Name || t.kind == T.Text) && is(toks[i + 1], .Punct, ":") {
             let v = toks[i + 2]
             let name = if bcloud.env.is_key_name(t.text) { t.text.clone() } else { "(unusual name)" }
             check_prop_secret(file, all_, bindings, i, name, mut out)
@@ -809,6 +1034,9 @@ pub fn scan_text(file: str, s: str, mut out: Report) {
         }
         if t.kind == T.Text && ((t.fixed && is_secret_text(t.text)) || embeds_secret(all_, t)) { out.findings.push(Finding { rule: "hardcoded-secret", severity: .High, file: file.clone(), line: t.line, name: "(value)" }) }
         i += 1
+    }
+    if pending is .Some(p) {
+        out.findings.push(Finding { rule: "bicep-syntax", severity: .High, file: file.clone(), line: p.line, name: "truncated declaration" })
     }
     // A file that is cut off leaves its blocks open.
     while blocks.len() > 0 { close_block(mut blocks, mut out) }

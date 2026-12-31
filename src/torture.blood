@@ -951,6 +951,12 @@ priv fn check_bicep_polish(b: Bench) -> Check needs { World } fails { std.sys.Io
         "var ok = '${b.word}'\n}\n",
         "var s = '${b.word}\n",
         "resource st 'Microsoft.Storage/storageAccounts@2023-01-01'\n",
+        "resource st '${b.word}'\n",
+        "resource st '${b.word}",
+        "resource st '${b.word}' = { name: 's' }\n",
+        "resource ${b.word} 'Microsoft.Storage/storageAccounts@2023-05-01'\n",
+        "resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = if (true)\n",
+        "resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = if (true)\nvar ok = '${b.word}'\n",
     ] {
         put_text(path, bad)?
         let txt = bcloud.app.run(settings(b), ["bicep", "audit", "bicep-polish"])
@@ -962,6 +968,38 @@ priv fn check_bicep_polish(b: Bench) -> Check needs { World } fails { std.sys.Io
         let mcp = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
         c.watch(b, "malformed bicep MCP", mcp)
         c.expect("malformed bicep MCP missed", mcp.contains("\"isError\":false") && mcp.contains("bicep-syntax"))
+    }
+
+    // 4. Loop resource with inline object literals in iterable (plain and conditional).
+    for loop_src in [
+        "resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = [for x in [{ name: 'store' }]: {\n  name: x.name\n  properties: { minimumTlsVersion: 'TLS1_0', allowBlobPublicAccess: true, supportsHttpsTrafficOnly: false }\n}]\n",
+        "resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = [for (x, idx) in [{ name: 'store', ok: true }]: if (x.ok) {\n  name: x.name\n  properties: { minimumTlsVersion: 'TLS1_0', allowBlobPublicAccess: true, supportsHttpsTrafficOnly: false }\n}]\n",
+    ] {
+        put_text(path, loop_src)?
+        for form in ["--json", "--"] {
+            let o = bcloud.app.run(settings(b), ["bicep", "audit", form.clone(), "bicep-polish"])
+            c.watch(b, "bicep loop inline obj", both(o))
+            c.expect("bicep loop inline obj missed findings", o.code == 1 && o.out.contains("old-tls") && o.out.contains("public-blob-access") && o.out.contains("https-not-enforced"))
+        }
+        let m_loop = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
+        c.watch(b, "MCP bicep loop inline obj", m_loop)
+        c.expect("MCP bicep loop inline obj missed findings", m_loop.contains("\"isError\":false") && m_loop.contains("old-tls") && m_loop.contains("public-blob-access") && m_loop.contains("https-not-enforced"))
+    }
+
+    // 5. Security rules via `securityRules: [rule]` and `var rules = [rule]`.
+    for nsg_src in [
+        "var rule = { name: 'one', properties: { access: 'Allow', direction: 'Inbound', sourceAddressPrefix: '*' } }\nresource nsg 'Microsoft.Network/networkSecurityGroups@2023-09-01' = {\n  properties: { securityRules: [rule] }\n}\n",
+        "var rule = { name: 'one', properties: { access: 'Allow', direction: 'Inbound', sourceAddressPrefix: '*' } }\nvar rules = [rule]\nresource nsg 'Microsoft.Network/networkSecurityGroups@2023-09-01' = {\n  properties: { securityRules: rules }\n}\n",
+    ] {
+        put_text(path, nsg_src)?
+        for form in ["--json", "--"] {
+            let o = bcloud.app.run(settings(b), ["bicep", "audit", form.clone(), "bicep-polish"])
+            c.watch(b, "bicep nsg var rule", both(o))
+            c.expect("bicep nsg var rule missed open-to-internet", o.code == 1 && o.out.contains("open-to-internet"))
+        }
+        let m_nsg = bcloud.mcp.handle(settings(b), mcp_call) ?? ""
+        c.watch(b, "MCP bicep nsg var rule", m_nsg)
+        c.expect("MCP bicep nsg var rule missed open-to-internet", m_nsg.contains("\"isError\":false") && m_nsg.contains("open-to-internet"))
     }
     c
 }
