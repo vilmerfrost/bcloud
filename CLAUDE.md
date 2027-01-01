@@ -1,6 +1,6 @@
 # CLAUDE.md: `bcloud` v2.8.0
 
-Build with Blood 0.0.28. Check `bcloud --version`, `bcloud bicep --help` and `bcloud bicep audit . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
+Build with Blood 0.0.30. Check `bcloud --version`, `bcloud bicep --help` and `bcloud bicep audit . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
 The environment auditor unwraps single-line YAML quotes. Empty quotes, `null # note` and comment-only values fail `--require`. Quoted hashes and URL fragments stay intact.
 A quoted `DATABASE_URL` works with `pg --env-file`. Each JSON key keeps its own value, including duplicate keys.

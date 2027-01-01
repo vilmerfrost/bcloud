@@ -15,7 +15,7 @@ Global `--root` and `--json` work before or after commands, including `mcp` and 
 Valued options accept `--flag=value`. Only `pg query` takes `--max-rows`.
 
 Looks at PostgreSQL databases, Docker containers, Bicep files and `.env` files without showing a secret. A command line
-tool and an MCP server in one binary. Pure Blood `0.0.28` with no Python, no `psql`, no `docker` and no `az` program behind it.
+tool and an MCP server in one binary. Pure Blood `0.0.30` with no Python, no `psql`, no `docker` and no `az` program behind it.
 
 ```sh
 blood build --release -o ./bcloud
