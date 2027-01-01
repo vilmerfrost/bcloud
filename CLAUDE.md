@@ -34,7 +34,7 @@ Try all resolved addresses after host checks. Keep PostgreSQL frame limits and r
 2. Follow [AGENTS.md](AGENTS.md). User guide: [README.md](README.md).
 3. **0% Python**, functions at 450 lines or less, `provide { std.sys.Host }` in `src/main.blood` and tests only.
 4. **Allowlists only.** Never swap one for a list of forbidden things. No text from outside in an error.
-5. **Gate:** `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test`, then `./bcloud torture-check --all` (`19/19`, `0` bytes leaked), then
+5. **Gate:** `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`86` tests), then `./bcloud torture-check --all` (`19/19`, `0` bytes leaked), then
    `bsynth scan --repo . --json`.
 
 ## Offline analysis and verification

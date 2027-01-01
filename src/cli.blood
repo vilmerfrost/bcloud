@@ -63,7 +63,7 @@ const OTHER: str = r#"  bcloud env diff <a> <b>          keys missing from or ex
   --root DIR                       the folder that no file may lead out of (default .)
 
 Exit status: 0 fine (or medium/low bicep findings only), 1 refused, failed or high-severity/audit findings, 2 wrong usage.
-bcloud.toml in the root widens what is allowed (loaded by env-audit without --require/--example, pg, docker and verify dry-run/remote). BCLOUD_OFF=1 disables inspections (0) and MCP tool calls. Torture checks still run.
+bcloud.toml in the root widens what is allowed (loaded by env-audit without --require/--example, pg query/explain/schema/analyze, pg migrate-check --dsn, docker and verify dry-run/remote). BCLOUD_OFF=1 disables inspections (0) and MCP tool calls. Torture checks still run.
 "#
 
 /// Command line arguments, held against the flags a command knows.

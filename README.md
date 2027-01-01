@@ -227,7 +227,7 @@ Every answer goes through `bsafe.redact` at the end as well.
 
 ## Configuration
 
-`bcloud.toml` in the root, see [bcloud.example.toml](bcloud.example.toml). It is the only way to allow another machine. Commands that load configuration (`pg query`, `pg explain`, `pg schema`, `pg migrate-check`, `docker *`, `verify --mode dry-run|remote`, and `env-audit` when neither `--require` nor `--example` is passed) fail if `bcloud.toml` is broken, has an unknown key or is a link out of the root. Commands that do not consult `bcloud.toml` (`bicep audit`, `env diff`, `pg analyze`, `pg plan-drift`, `verify --mode fixture`) do not load it. Whoever may write this file may widen what an agent can reach, so keep it out of the agent's hands.
+`bcloud.toml` in the root, see [bcloud.example.toml](bcloud.example.toml). It is the only way to allow another machine. Commands that load configuration (`pg query`, `pg explain`, `pg schema`, `pg analyze`, `pg migrate-check` when `--dsn` is supplied, `docker *`, `verify --mode dry-run|remote`, and `env-audit` when neither `--require` nor `--example` is passed) fail if `bcloud.toml` is broken, has an unknown key or is a link out of the root. Commands that do not consult `bcloud.toml` (`bicep audit`, `env diff`, `pg plan-drift`, offline `pg migrate-check` without `--dsn`, `verify --mode fixture`) do not load it. Whoever may write this file may widen what an agent can reach, so keep it out of the agent's hands.
 
 ## MCP
 

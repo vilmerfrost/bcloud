@@ -8,4 +8,4 @@ Blood 0.0.28 with bsafe 0.4.0 and btelemetry 0.4.0.
 - Bicep audit resolves `var`/`param` indirections up to exact depth 24 (including `[cfg.web]` list elements), skips resource `tags` metadata for security rules, diagnoses malformed syntax including missing object property values as `bicep-syntax`, and exits 1 on high-severity findings. MCP `tools/call` returns JSON-RPC `-32602` for invalid tool/argument protocol envelopes and explicit `null` on `bcloud_verify` `target`/`confirm_remote`.
 
 See [README.md](README.md) for example inputs, limits, exit codes and MCP arguments.
-The release gate includes uncached tests, 19 torture checks with zero leaked bytes, hazard and lint scans, and cold offline runs under one second on macOS arm64 and Linux x86_64.
+The release gate includes `86` uncached tests, `19` torture checks with zero leaked bytes, hazard and lint scans, and cold offline runs under one second on macOS arm64 and Linux x86_64.
