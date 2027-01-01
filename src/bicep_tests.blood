@@ -1089,3 +1089,113 @@ resource v 'Microsoft.KeyVault/vaults@2023-07-01' = {
         assert rd_js.code == 1 && rd_js.out.contains("\"rule\":\"old-tls\"")
     }
 }
+
+test "bicep: Stress #4 incomplete and malformed syntax fragments emit high-severity bicep-syntax" {
+    let marker = "LEAK_GUARD_S4_888"
+    let bad_fragments: Vec<str> = [
+        // Truncated resource declarations (missing body, unclosed block, stray tokens).
+        "resource r 'Microsoft.Storage/storageAccounts@2023-01-01' =\n",
+        "resource r 'Microsoft.Storage/...' =\n",
+        "resource r 'Microsoft.Storage/storageAccounts@2023-01-01' existing =\n",
+        "resource r 'Microsoft.Storage/storageAccounts@2023-01-01' =\nparam loc string = 'eastus'\n",
+        "resource r 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: '$marker'\n",
+        "resource r 'Microsoft.Storage/storageAccounts@2023-01-01' = {} trailing\n",
+        "resource r 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name = '$marker'\n}\n",
+        "resource r 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name\n}\n",
+        "resource r 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: 'ok'\n  resource\n}\n",
+        "resource 123 'Microsoft.Storage/storageAccounts@2023-01-01' = {}\n",
+        // Truncated or malformed module / test blocks.
+        "module m './mod.bicep' =\n",
+        "module m './mod.bicep' = {\n  name: '$marker'\n",
+        "module m './mod.bicep' = 123\n",
+        "module m './mod.bicep' bogus = {}\n",
+        "module m './mod.bicep' = if () {}\n",
+        "module m './mod.bicep' = [for x in xs: ]\n",
+        "module m './mod.bicep' = {} extra\n",
+        "test t './main.bicep' = 123\n",
+        // Stray top-level incomplete declarations, trailing operators, dangling decorators, bad imports/funcs.
+        "resource\n",
+        "module\n",
+        "param\n",
+        "param p\n",
+        "var\n",
+        "var x garbage = 1\n",
+        "var x = 1 +\n",
+        "var x = cond ?\n",
+        "var x = cond ? 'a' :\n",
+        "var x = a &&\n",
+        "var x = 1 +\nresource r\n",
+        "output o = 'missing-type'\n",
+        "func foo()\n",
+        "func foo(a string) string\n",
+        "func foo(a string) string =>\n",
+        "@secure()\n",
+        "@secure\nparam p string\n",
+        "import { a }\n",
+        "import * as ns\n",
+        "using 123\n",
+        "extends 123\n",
+        "var obj = {\n  a: 'ok'\n  broken_key\n}\n",
+        "var obj = { $marker = 'bad' }\n",
+    ]
+    for src in bad_fragments {
+        let r = Report { files: 0, resources: [], findings: [], skipped: 0 }
+        scan_text("bad_s4.bicep", src, mut r)
+        let has_syntax = false
+        for f in r.findings {
+            if f.rule == "bicep-syntax" && f.severity == Severity.High { has_syntax = true }
+            assert !f.name.contains(marker) && !f.rule.contains(marker)
+        }
+        assert has_syntax
+    }
+
+    // Valid Bicep controls must stay 100% clean (zero false positives).
+    let valid_controls: Vec<str> = [
+        "param p string?\n",
+        "type NullableStr = string?\n",
+        "type ObjType = {\n  @description('extra')\n  *: string\n  mode: string?\n}\n",
+        r#"func greet(name string) string => 'hello ${name}'
+"#,
+        "func add(a int, b int) int =>\n  a + b\n",
+        "import { a, b as c } from './lib.bicep'\n",
+        "import * as lib from './lib.bicep'\n",
+        "using none\n",
+        "extends './base.bicepparam'\n",
+        "resource st 'Microsoft.Storage/storageAccounts@2023-01-01' =\n{\n  name: 'cleanst'\n  properties: {\n    supportsHttpsTrafficOnly: true\n    minimumTlsVersion: 'TLS1_2'\n    allowBlobPublicAccess: false\n  }\n}\n",
+        "module m './mod.bicep' = if (deploy) {\n  name: 'mod1'\n  params: {\n    env: 'prod'\n  }\n}\n",
+        "module ms './mod.bicep' = [for item in items: {\n  name: item\n  params: {}\n}]\n",
+        "var expr = cond\n  ? 'a'\n  : 'b'\n",
+        "var sum = 1 +\n  2\n",
+        "var obj = {\n  a: cond\n    ? 'x'\n    : 'y'\n  b:\n    'val'\n  'quoted-key': 'ok'\n}\n",
+    ]
+    for src in valid_controls {
+        std.test.assert_eq("valid S4 control", found(src), "")
+    }
+
+    // E2E CLI text, CLI JSON, and MCP checks on truncated fragments + valid control.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcloud-bicep-s4-")?
+        defer tmp.close()?
+        let s = bcloud.app.Settings { root: tmp.path() }
+        let mcp_call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bcloud_bicep_audit","arguments":{"dir":"."}}}"#
+
+        for bad in [
+            "resource r 'Microsoft.Storage/storageAccounts@2023-01-01' =\n",
+            "module m './mod.bicep' = {\n  name: 'm'\n",
+            "var x = 1 +\n",
+            "@secure()\n",
+        ] {
+            std.sys.write_text(tmp.join("main.bicep")?, bad)?
+            let txt = bcloud.app.run(s, ["bicep", "audit", "."])
+            assert txt.code == 1 && txt.out.contains("bicep-syntax")
+            let js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+            assert js.code == 1 && js.out.contains("\"rule\":\"bicep-syntax\"") && js.out.contains("\"severity\":\"high\"")
+            let mcp = bcloud.mcp.handle(s, mcp_call) ?? ""
+            assert mcp.contains("\"isError\":false") && mcp.contains("bicep-syntax")
+        }
+
+        std.sys.write_text(tmp.join("main.bicep")?, valid_controls[9])?
+        let ok_js = bcloud.app.run(s, ["bicep", "audit", ".", "--json"])
+        assert ok_js.code == 0 && ok_js.out.contains("\"findings\":[]")
+    }
+}

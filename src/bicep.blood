@@ -520,18 +520,38 @@ const TOP_KEYWORDS: [str; 16] = [
     "module", "output", "import", "extension", "provider", "using", "extends", "assert", "test",
 ]
 
+priv fn is_ident(t: Tok) -> bool {
+    t.kind == T.Name && t.text.len() > 0 && (std.text.is_ascii_alpha(t.text.byte(0)) || t.text.byte(0) == '_')
+}
+
 priv fn starts_decl(toks: Vec<Tok>, j: u64) -> bool {
     if is(toks[j], .Punct, "@") { return true }
     if toks[j].kind != T.Name { return false }
     if toks[j].text == "targetScope" { return is(toks[j + 1], .Punct, "=") }
-    bcloud.names.one_of(toks[j].text, TOP_KEYWORDS) && (toks[j + 1].kind == T.Name || toks[j + 1].kind == T.Text)
+    bcloud.names.one_of(toks[j].text, TOP_KEYWORDS) && (toks[j + 1].kind == T.Name || toks[j + 1].kind == T.Text || is(toks[j + 1], .Punct, "{") || is(toks[j + 1], .Punct, "*"))
 }
 
-priv fn ends_with_continuation(toks: Vec<Tok>, start: u64, end: u64) -> bool {
+priv fn is_lone_keyword_line(toks: Vec<Tok>, i: u64, end: u64) -> bool {
+    i + 1 == end && toks[i].kind == T.Name && bcloud.names.one_of(toks[i].text, TOP_KEYWORDS)
+}
+
+priv fn is_expr_cont_punct(toks: Vec<Tok>, idx: u64) -> bool {
+    let t = toks[idx]
+    if t.kind != T.Punct { return false }
+    if t.text == "=" || t.text == "?" || t.text == ":" || t.text == "|" || t.text == "&" || t.text == "+" || t.text == "-" || t.text == "*" || t.text == "/" || t.text == "%" || t.text == "<" || t.text == ">" || t.text == "." {
+        return true
+    }
+    idx > 0 && is(toks[idx - 1], .Punct, "=") && t.text == ">"
+}
+
+priv fn ends_with_continuation(toks: Vec<Tok>, start: u64, end: u64, allow_nullable_q: bool) -> bool {
     if end <= start { return false }
-    let last = toks[end - 1]
-    if is(last, .Punct, "=") || is(last, .Punct, "?") || is(last, .Punct, ":") || is(last, .Punct, "|") || is(last, .Punct, "&") || is(last, .Punct, "+") { return true }
-    end >= start + 2 && is(toks[end - 2], .Punct, "=") && is(last, .Punct, ">")
+    let last_i = end - 1
+    let last = toks[last_i]
+    if allow_nullable_q && is(last, .Punct, "?") && (last_i == start || !is(toks[last_i - 1], .Punct, "?")) {
+        return false
+    }
+    is_expr_cont_punct(toks, last_i)
 }
 
 priv fn is_type_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == '/' }
@@ -581,28 +601,50 @@ priv fn check_if_body(toks: Vec<Tok>, if_idx: u64, limit: u64, line: u64) -> u64
 
 priv fn check_resource_rhs(toks: Vec<Tok>, after: u64, real_len: u64, line: u64) -> u64 fails { SyntaxErr } {
     if after >= real_len { fail SyntaxErr { line, why: "truncated declaration" } }
-    if is(toks[after], .Punct, "{") { return after }
-    if is(toks[after], .Name, "if") { return check_if_body(toks, after, real_len, line)? }
+    if is(toks[after], .Punct, "{") {
+        let close = match_bracket(toks, after, "{", "}")
+        if close <= after || close >= real_len { fail SyntaxErr { line, why: "truncated declaration" } }
+        if toks[close + 1].kind != T.Newline { fail SyntaxErr { line: toks[close + 1].line, why: "unexpected trailing token" } }
+        return close
+    }
+    if is(toks[after], .Name, "if") {
+        let body = check_if_body(toks, after, real_len, line)?
+        let close = match_bracket(toks, body, "{", "}")
+        if close <= body || close >= real_len { fail SyntaxErr { line, why: "truncated declaration" } }
+        if toks[close + 1].kind != T.Newline { fail SyntaxErr { line: toks[close + 1].line, why: "unexpected trailing token" } }
+        return close
+    }
     if is(toks[after], .Punct, "[") {
         let close = match_bracket(toks, after, "[", "]")
         if close <= after || close >= real_len { fail SyntaxErr { line, why: "truncated declaration" } }
+        if toks[close + 1].kind != T.Newline { fail SyntaxErr { line: toks[close + 1].line, why: "unexpected trailing token" } }
         let f = skip_lines(toks, after + 1)
         if f >= close || !is(toks[f], .Name, "for") { fail SyntaxErr { line, why: "truncated declaration" } }
         let k = f + 1
         let d: u64 = 0
+        let saw_in = false
         while k < close {
             let t = toks[k]
             if t.kind == T.Punct {
                 if t.text == "{" || t.text == "[" || t.text == "(" { d += 1; k += 1; continue }
                 if (t.text == "}" || t.text == "]" || t.text == ")") && d > 0 { d -= 1; k += 1; continue }
                 if d == 0 && t.text == ":" {
+                    if !saw_in { fail SyntaxErr { line, why: "truncated declaration" } }
                     let body = skip_lines(toks, k + 1)
-                    if body < close && is(toks[body], .Punct, "{") { return close }
+                    if body < close && is(toks[body], .Punct, "{") {
+                        let bclose = match_bracket(toks, body, "{", "}")
+                        if bclose > body && bclose < close && skip_lines(toks, bclose + 1) == close { return close }
+                        fail SyntaxErr { line, why: "unexpected trailing token" }
+                    }
                     if body < close && is(toks[body], .Name, "if") {
-                        let _ = check_if_body(toks, body, close, line)?
-                        return close
+                        let ibody = check_if_body(toks, body, close, line)?
+                        let bclose = match_bracket(toks, ibody, "{", "}")
+                        if bclose > ibody && bclose < close && skip_lines(toks, bclose + 1) == close { return close }
+                        fail SyntaxErr { line, why: "unexpected trailing token" }
                     }
                 }
+            } else if d == 0 && is(t, .Name, "in") {
+                saw_in = true
             }
             k += 1
         }
@@ -611,42 +653,122 @@ priv fn check_resource_rhs(toks: Vec<Tok>, after: u64, real_len: u64, line: u64)
     fail SyntaxErr { line, why: "truncated declaration" }
 }
 
+priv fn check_decorator_call(toks: Vec<Tok>, i: u64, end: u64) -> Option<u64> {
+    if i + 1 >= end || !is_ident(toks[i + 1]) { return .None }
+    let k = i + 2
+    while k + 1 < end && is(toks[k], .Punct, ".") && is_ident(toks[k + 1]) { k += 2 }
+    if k >= end || !is(toks[k], .Punct, "(") { return .None }
+    let rp = match_bracket(toks, k, "(", ")")
+    if rp <= k || rp >= end { return .None }
+    .Some(rp)
+}
+
+priv fn find_arrow_in(toks: Vec<Tok>, from: u64, end: u64) -> Option<u64> {
+    let k = from
+    let d: u64 = 0
+    while k + 1 < end {
+        let t = toks[k]
+        if t.kind == T.Punct {
+            if t.text == "{" || t.text == "[" || t.text == "(" { d += 1 }
+            else if (t.text == "}" || t.text == "]" || t.text == ")") && d > 0 { d -= 1 }
+            else if d == 0 && t.text == "=" && is(toks[k + 1], .Punct, ">") { return .Some(k) }
+        }
+        k += 1
+    }
+    .None
+}
+
+priv fn check_import_or_ext_tail(toks: Vec<Tok>, from: u64, end: u64, line: u64) fails { SyntaxErr } {
+    let k = from
+    let d: u64 = 0
+    while k < end {
+        let t = toks[k]
+        if t.kind == T.Punct {
+            if t.text == "{" || t.text == "[" || t.text == "(" { d += 1 }
+            else if (t.text == "}" || t.text == "]" || t.text == ")") && d > 0 { d -= 1 }
+        } else if d == 0 && t.kind == T.Name {
+            if t.text == "with" {
+                let next = skip_lines(toks, k + 1)
+                if next >= end || !is(toks[next], .Punct, "{") { fail SyntaxErr { line, why: "truncated declaration" } }
+            } else if t.text == "as" {
+                if k + 1 >= end || !is_ident(toks[k + 1]) { fail SyntaxErr { line, why: "truncated declaration" } }
+            } else if t.text == "from" {
+                if k + 1 >= end || toks[k + 1].kind != T.Text { fail SyntaxErr { line, why: "truncated declaration" } }
+            }
+        }
+        k += 1
+    }
+}
+
 priv fn check_top_level_syntax(toks: Vec<Tok>) -> Option<SyntaxErr> {
     let real_len = if toks.len() >= 6 { toks.len() - 6 } else { 0 }
     let i: u64 = 0
     let prev_continues = false
+    let cont_line: u64 = 0
+    let pending_dec_line: u64 = 0
     let saw_stmt = false
     while i < real_len {
         if toks[i].kind == T.Newline { i += 1; continue }
         let t = toks[i]
         let end = statement_end(toks, i)
         if is(t, .Punct, "@") {
-            if i + 1 >= real_len || toks[i + 1].kind != T.Name { return .Some(SyntaxErr { line: t.line, why: "unexpected top-level syntax" }) }
+            if prev_continues { return .Some(SyntaxErr { line: cont_line, why: "truncated expression" }) }
+            let .Some(rp) = check_decorator_call(toks, i, end) else {
+                return .Some(SyntaxErr { line: t.line, why: "invalid decorator" })
+            }
+            if rp + 1 != end { return .Some(SyntaxErr { line: t.line, why: "invalid decorator" }) }
+            if pending_dec_line == 0 { pending_dec_line = t.line }
             prev_continues = false
             i = end + 1
             continue
         }
         if is(t, .Punct, "#") && is(toks[i + 1], .Name, "disable") {
-            prev_continues = false
             i = end + 1
             continue
         }
-        if prev_continues || (saw_stmt && (is(t, .Punct, "?") || is(t, .Punct, ":") || is(t, .Punct, "|") || (is(t, .Punct, "&") && is(toks[i + 1], .Punct, "&")))) {
-            prev_continues = ends_with_continuation(toks, i, end)
+        if prev_continues {
+            if starts_decl(toks, i) || is_lone_keyword_line(toks, i, end) {
+                return .Some(SyntaxErr { line: cont_line, why: "truncated declaration" })
+            }
+            prev_continues = ends_with_continuation(toks, i, end, false)
+            if prev_continues { cont_line = toks[end - 1].line }
+            i = end + 1
+            continue
+        }
+        if saw_stmt && (is(t, .Punct, "?") || is(t, .Punct, ":") || is(t, .Punct, "|") || (is(t, .Punct, "&") && is(toks[i + 1], .Punct, "&"))) {
+            if pending_dec_line != 0 { return .Some(SyntaxErr { line: pending_dec_line, why: "dangling decorator" }) }
+            prev_continues = ends_with_continuation(toks, i, end, false)
+            if prev_continues { cont_line = toks[end - 1].line }
             i = end + 1
             continue
         }
         if t.kind != T.Name || !bcloud.names.one_of(t.text, TOP_KEYWORDS) {
             return .Some(SyntaxErr { line: t.line, why: "unexpected top-level syntax" })
         }
+        pending_dec_line = 0
         saw_stmt = true
-        if bcloud.names.one_of(t.text, ["var", "output", "type", "metadata", "assert"]) {
-            if i + 1 >= end || toks[i + 1].kind != T.Name { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+        let allow_nullable_q = false
+        if bcloud.names.one_of(t.text, ["var", "type", "metadata", "assert"]) {
+            if i + 2 >= end || !is_ident(toks[i + 1]) || !is(toks[i + 2], .Punct, "=") {
+                return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+            }
+            let after = skip_lines(toks, i + 3)
+            if after >= real_len || starts_decl(toks, after) || is_lone_keyword_line(toks, after, statement_end(toks, after)) {
+                return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+            }
+            allow_nullable_q = t.text == "type"
+        } else if t.text == "output" {
+            if i + 3 >= end || !is_ident(toks[i + 1]) { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
             let .Some(eq) = find_eq_in(toks, i + 2, end) else { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            if eq <= i + 2 { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
             let after = skip_lines(toks, eq + 1)
-            if after >= real_len || starts_decl(toks, after) { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            if after >= real_len || starts_decl(toks, after) || is_lone_keyword_line(toks, after, statement_end(toks, after)) {
+                return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+            }
         } else if bcloud.names.one_of(t.text, ["resource", "module", "test"]) {
-            if i + 2 >= end || toks[i + 1].kind != T.Name || toks[i + 2].kind != T.Text { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            if i + 2 >= end || !is_ident(toks[i + 1]) || toks[i + 2].kind != T.Text {
+                return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+            }
             let eq: u64 = 0
             if t.text == "resource" {
                 if !toks[i + 2].fixed || !is_valid_resource_type(toks[i + 2].text, true) {
@@ -656,62 +778,237 @@ priv fn check_top_level_syntax(toks: Vec<Tok>) -> Option<SyntaxErr> {
                 else if i + 4 < end && is(toks[i + 3], .Name, "existing") && is(toks[i + 4], .Punct, "=") { eq = i + 4 }
                 else { return .Some(SyntaxErr { line: t.line, why: "invalid resource declaration" }) }
             } else {
-                let .Some(found_eq) = find_eq_in(toks, i + 3, end) else { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
-                eq = found_eq
+                if !toks[i + 2].fixed || toks[i + 2].text.len() == 0 {
+                    return .Some(SyntaxErr { line: t.line, why: "invalid declaration" })
+                }
+                if i + 3 < end && is(toks[i + 3], .Punct, "=") { eq = i + 3 }
+                else { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
             }
             let after = skip_lines(toks, eq + 1)
             if after >= real_len || starts_decl(toks, after) { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
-            if t.text == "resource" {
-                let rhs = check_resource_rhs(toks, after, real_len, t.line) catch { e => return .Some(e) }
-                if rhs > end { end = statement_end(toks, rhs) }
+            if t.text == "test" {
+                if !is(toks[after], .Punct, "{") { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+                let close = match_bracket(toks, after, "{", "}")
+                if close <= after || close >= real_len { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+                if toks[close + 1].kind != T.Newline { return .Some(SyntaxErr { line: toks[close + 1].line, why: "unexpected trailing token" }) }
+                end = close + 1
+            } else {
+                let close = check_resource_rhs(toks, after, real_len, t.line) catch { e => return .Some(e) }
+                end = close + 1
             }
         } else if t.text == "param" {
-            if i + 2 >= end || toks[i + 1].kind != T.Name { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            if i + 2 >= end || !is_ident(toks[i + 1]) { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
             if find_eq_in(toks, i + 2, end) is .Some(eq) {
                 let after = skip_lines(toks, eq + 1)
-                if after >= real_len || starts_decl(toks, after) { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+                if after >= real_len || starts_decl(toks, after) || is_lone_keyword_line(toks, after, statement_end(toks, after)) {
+                    return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+                }
+            } else {
+                allow_nullable_q = true
             }
         } else if t.text == "targetScope" {
             if i + 1 >= end || !is(toks[i + 1], .Punct, "=") { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
             let after = skip_lines(toks, i + 2)
-            if after >= real_len || starts_decl(toks, after) { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            if after >= real_len || starts_decl(toks, after) || is_lone_keyword_line(toks, after, statement_end(toks, after)) {
+                return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+            }
         } else if t.text == "func" {
-            if i + 2 >= end || toks[i + 1].kind != T.Name || !is(toks[i + 2], .Punct, "(") { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
-        } else if i + 1 >= end {
-            return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+            if i + 3 >= end || !is_ident(toks[i + 1]) || !is(toks[i + 2], .Punct, "(") {
+                return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+            }
+            let rp = match_bracket(toks, i + 2, "(", ")")
+            if rp <= i + 2 || rp >= end { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            let .Some(arrow) = find_arrow_in(toks, rp + 1, end) else {
+                return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+            }
+            if arrow <= rp + 1 { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            let after = skip_lines(toks, arrow + 2)
+            if after >= real_len || starts_decl(toks, after) || is_lone_keyword_line(toks, after, statement_end(toks, after)) {
+                return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+            }
+        } else if t.text == "using" {
+            if i + 2 != end || (toks[i + 1].kind != T.Text && !is(toks[i + 1], .Name, "none")) {
+                return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+            }
+        } else if t.text == "extends" {
+            if i + 2 != end || toks[i + 1].kind != T.Text {
+                return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+            }
+        } else if t.text == "import" {
+            if i + 1 >= end { return .Some(SyntaxErr { line: t.line, why: "truncated declaration" }) }
+            if is(toks[i + 1], .Punct, "{") {
+                let rc = match_bracket(toks, i + 1, "{", "}")
+                if rc <= i + 1 || rc + 2 >= end || !is(toks[rc + 1], .Name, "from") || toks[rc + 2].kind != T.Text {
+                    return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+                }
+            } else if is(toks[i + 1], .Punct, "*") {
+                if i + 5 >= end || !is(toks[i + 2], .Name, "as") || !is_ident(toks[i + 3]) || !is(toks[i + 4], .Name, "from") || toks[i + 5].kind != T.Text {
+                    return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+                }
+            } else {
+                if toks[i + 1].kind != T.Text && !is_ident(toks[i + 1]) {
+                    return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+                }
+                check_import_or_ext_tail(toks, i + 2, end, t.line) catch { e => return .Some(e) }
+            }
+        } else {
+            if i + 1 >= end || (toks[i + 1].kind != T.Text && !is_ident(toks[i + 1])) {
+                return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+            }
+            check_import_or_ext_tail(toks, i + 2, end, t.line) catch { e => return .Some(e) }
         }
-        prev_continues = ends_with_continuation(toks, i, end)
+        prev_continues = ends_with_continuation(toks, i, end, allow_nullable_q)
+        if prev_continues { cont_line = toks[end - 1].line }
         i = end + 1
     }
+    if prev_continues { return .Some(SyntaxErr { line: cont_line, why: "truncated expression" }) }
+    if pending_dec_line != 0 { return .Some(SyntaxErr { line: pending_dec_line, why: "dangling decorator" }) }
     .None
 }
 
-priv fn pop_delim(mut delims: Vec<u8>) { let _ = delims.pop() catch { NotFound { .. } => 0u8 } }
+@derive(Copy, Eq)
+priv enum DelimKind { Brace, ImportBrace, Bracket, Paren }
 
-/// Validates that `:` inside object literals (and expressions) is followed by a value expression.
+@derive(Copy, Eq)
+priv enum ObjState { ExpectKey, AfterKey, InValue }
+
+@derive(Copy)
+priv struct DelimFrame { kind: DelimKind, state: ObjState, last_cont: bool = false, nested_res: bool = false }
+
+priv fn pop_frame(mut frames: Vec<DelimFrame>) { let _ = frames.pop() catch { NotFound { .. } => DelimFrame { kind: .Paren, state: .InValue } } }
+
+/// Validates object literals, property `:` values, and nested resource starts in a single O(N) pass.
 priv fn check_object_syntax(toks: Vec<Tok>) -> Option<SyntaxErr> {
     let real_len = if toks.len() >= 6 { toks.len() - 6 } else { 0 }
-    let delims: Vec<u8> = []
-    for k in 0..real_len {
+    let frames: Vec<DelimFrame> = []
+    let k: u64 = 0
+    while k < real_len {
         let t = toks[k]
-        if t.kind == T.Punct {
-            if t.text == "{" { delims.push('{') }
-            else if t.text == "[" { delims.push('[') }
-            else if t.text == "(" { delims.push('(') }
-            else if t.text == "}" || t.text == "]" || t.text == ")" { pop_delim(mut delims) }
-            else if t.text == ":" {
-                let v = skip_lines(toks, k + 1)
-                if v >= real_len || is(toks[v], .Punct, "}") || is(toks[v], .Punct, ",") || is(toks[v], .Punct, "]") || is(toks[v], .Punct, ")") {
-                    return .Some(SyntaxErr { line: t.line, why: "missing property value" })
-                }
-                if delims.len() > 0 && delims[delims.len() - 1] == '{' && v > k + 1 && k > 0 && (toks[k - 1].kind == T.Name || toks[k - 1].kind == T.Text) {
-                    let prop_start = k == 1 || is(toks[k - 2], .Punct, "{") || is(toks[k - 2], .Punct, ",") || toks[k - 2].kind == T.Newline
-                    if prop_start && (toks[v].kind == T.Name || toks[v].kind == T.Text) && v + 1 < real_len && is(toks[v + 1], .Punct, ":") {
-                        return .Some(SyntaxErr { line: t.line, why: "missing property value" })
+        let in_obj = frames.len() > 0 && frames[frames.len() - 1].kind == DelimKind.Brace
+        if t.kind == T.Newline {
+            if in_obj {
+                let top = frames.len() - 1
+                if frames[top].state == ObjState.InValue && !frames[top].last_cont && !frames[top].nested_res {
+                    let next = skip_lines(toks, k + 1)
+                    if next < real_len {
+                        let nt = toks[next]
+                        let cont_start = is(nt, .Punct, "?") || is(nt, .Punct, ":") || is(nt, .Punct, "|") || is(nt, .Punct, ".") || is(nt, .Punct, "+") || is(nt, .Punct, "-") || (is(nt, .Punct, "&") && is(toks[next + 1], .Punct, "&"))
+                        if !cont_start { frames[top].state = ObjState.ExpectKey }
                     }
                 }
             }
+            k += 1
+            continue
         }
+        if is(t, .Punct, "{") {
+            let kind = if k > 0 && is(toks[k - 1], .Name, "import") { DelimKind.ImportBrace } else { DelimKind.Brace }
+            if in_obj {
+                let top = frames.len() - 1
+                if frames[top].state == ObjState.ExpectKey { return .Some(SyntaxErr { line: t.line, why: "expected ':' in object property" }) }
+                frames[top].last_cont = false
+            }
+            frames.push(DelimFrame { kind, state: ObjState.ExpectKey })
+            k += 1
+            continue
+        }
+        if is(t, .Punct, "[") || is(t, .Punct, "(") {
+            if in_obj {
+                let top = frames.len() - 1
+                if frames[top].state == ObjState.ExpectKey { return .Some(SyntaxErr { line: t.line, why: "expected ':' in object property" }) }
+                frames[top].last_cont = false
+            }
+            frames.push(DelimFrame { kind: if t.text == "[" { DelimKind.Bracket } else { DelimKind.Paren }, state: ObjState.InValue })
+            k += 1
+            continue
+        }
+        if is(t, .Punct, "}") || is(t, .Punct, "]") || is(t, .Punct, ")") {
+            if in_obj && t.text == "}" && frames[frames.len() - 1].state == ObjState.AfterKey {
+                return .Some(SyntaxErr { line: t.line, why: "missing property value" })
+            }
+            pop_frame(mut frames)
+            if frames.len() > 0 && frames[frames.len() - 1].kind == DelimKind.Brace {
+                let top = frames.len() - 1
+                if frames[top].nested_res {
+                    if t.text == "}" || t.text == "]" {
+                        frames[top].nested_res = false
+                        frames[top].state = ObjState.ExpectKey
+                        frames[top].last_cont = false
+                    } else {
+                        frames[top].last_cont = true
+                    }
+                } else {
+                    frames[top].last_cont = false
+                }
+            }
+            k += 1
+            continue
+        }
+        if is(t, .Punct, ":") {
+            let v = skip_lines(toks, k + 1)
+            if v >= real_len || is(toks[v], .Punct, "}") || is(toks[v], .Punct, ",") || is(toks[v], .Punct, "]") || is(toks[v], .Punct, ")") {
+                return .Some(SyntaxErr { line: t.line, why: "missing property value" })
+            }
+            if in_obj {
+                let top = frames.len() - 1
+                if frames[top].state == ObjState.ExpectKey {
+                    return .Some(SyntaxErr { line: t.line, why: "expected ':' in object property" })
+                }
+                if frames[top].state == ObjState.AfterKey {
+                    if v > k + 1 && (toks[v].kind == T.Name || toks[v].kind == T.Text) && v + 1 < real_len && is(toks[v + 1], .Punct, ":") {
+                        return .Some(SyntaxErr { line: t.line, why: "missing property value" })
+                    }
+                    frames[top].state = ObjState.InValue
+                    frames[top].last_cont = true
+                } else {
+                    frames[top].last_cont = true
+                }
+            }
+            k += 1
+            continue
+        }
+        if in_obj {
+            let top = frames.len() - 1
+            if is(t, .Punct, ",") {
+                if frames[top].state == ObjState.AfterKey { return .Some(SyntaxErr { line: t.line, why: "missing property value" }) }
+                frames[top].state = ObjState.ExpectKey
+                frames[top].last_cont = false
+                k += 1
+                continue
+            }
+            if frames[top].state == ObjState.ExpectKey {
+                if is(t, .Punct, "@") {
+                    let end = statement_end(toks, k)
+                    let .Some(rp) = check_decorator_call(toks, k, end) else {
+                        return .Some(SyntaxErr { line: t.line, why: "invalid decorator" })
+                    }
+                    if rp + 1 != end { return .Some(SyntaxErr { line: t.line, why: "invalid decorator" }) }
+                    k = end + 1
+                    continue
+                }
+                if is(t, .Punct, "#") && is(toks[k + 1], .Name, "disable") {
+                    k = statement_end(toks, k) + 1
+                    continue
+                }
+                if is(t, .Name, "resource") && !is(toks[k + 1], .Punct, ":") {
+                    if k + 1 >= real_len || !is_ident(toks[k + 1]) {
+                        return .Some(SyntaxErr { line: t.line, why: "truncated declaration" })
+                    }
+                    frames[top].nested_res = true
+                    frames[top].state = ObjState.InValue
+                    frames[top].last_cont = true
+                    k += 1
+                    continue
+                }
+                if (t.kind == T.Name || t.kind == T.Text || is(t, .Punct, "*")) && k + 1 < real_len && is(toks[k + 1], .Punct, ":") {
+                    frames[top].state = ObjState.AfterKey
+                    k += 1
+                    continue
+                }
+                return .Some(SyntaxErr { line: t.line, why: "expected ':' in object property" })
+            }
+            frames[top].last_cont = is_expr_cont_punct(toks, k)
+        }
+        k += 1
     }
     .None
 }
